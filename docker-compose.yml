@@ -33,6 +33,10 @@ services:
       # El usuario "guest" de RabbitMQ solo acepta conexiones desde localhost: entre contenedores hace falta otro.
       RABBITMQ_DEFAULT_USER: payments
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-payments}
+      # Sin busy-wait: por defecto los schedulers de Erlang giran en vacío esperando trabajo, y en un contenedor eso
+      # se ve como CPU real que le quitan a la API y a PostgreSQL. Medido en reposo (mediana de 4 y 3 mediciones):
+      # ~61 % de un núcleo -> ~42 %. Ver docs/rendimiento.md.
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "+sbwt none +sbwtdcpu none +sbwtdio none"
     ports:
       - "5672:5672"      # AMQP
       - "15672:15672"    # consola web: http://localhost:15672

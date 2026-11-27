@@ -1,0 +1,234 @@
+#!/usr/bin/env bash
+# Corre un escenario de k6 contra el stack de Compose, desde el mismo estado de datos cada vez, y junta lo que hace falta
+# para interpretarlo: latencias por tramo (k6), memoria y CPU por contenedor (docker stats), memoria de la JVM de la API,
+# pool de conexiones e hilos (Prometheus) y si algún contenedor murió por falta de memoria (OOM).
+#
+# Uso: ./scripts/load-test.sh <sweep|spike|hot> [etiqueta]
+# Requiere el stack levantado (docker compose up -d). Resultados en load/results/ (no se versionan).
+# ¡Borra los datos de las bases! Es solo para el entorno local de pruebas de carga.
+set -euo pipefail
+export MSYS_NO_PATHCONV=1   # Git Bash en Windows: no convertir "/payments" ni "/results" en rutas de Windows
+
+SCENARIO="${1:?Uso: $0 <sweep|spike|hot> [etiqueta]}"
+LABEL="${2:-}"
+case "$SCENARIO" in
+  sweep) SCRIPT=sweep.js;        WARMUP=100 ;;   # 90 s de calentamiento + 10 s de pausa
+  spike) SCRIPT=spike.js;        WARMUP=90 ;;
+  hot)   SCRIPT=hot-account.js;  WARMUP=70 ;;
+  *) echo "Escenario desconocido: $SCENARIO" >&2; exit 1 ;;
+esac
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+HOST_ROOT="$(cd "$ROOT" && (pwd -W 2>/dev/null || pwd))"   # ruta que entiende Docker (también en Windows)
+RUN_ID="$(date +%Y%m%d-%H%M%S)-${SCENARIO}${LABEL:+-$LABEL}"
+OUT="$ROOT/load/results"
+mkdir -p "$OUT"
+INFRA="$OUT/$RUN_ID-infra.md"
+PROM=http://localhost:9090
+K6_IMAGE=grafana/k6:1.8.3
+NETWORK="$(docker inspect payments-service-api-1 --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}')"
+
+cd "$ROOT"
+compose() { docker compose "$@"; }
+
+# --- Memoria de Windows (solo si hay PowerShell, o sea en la máquina de desarrollo; en Linux/CI se omite) ---
+# Si Windows se queda sin RAM, comprime y pagina la memoria de la VM de Docker y aparecen trabones de segundos que
+# ningún contenedor registra: los números dejan de valer. Por eso no se mide con menos de MIN_FREE_GB libres.
+#
+# En Linux (el runner de GitHub Actions) Docker corre directo sobre el host, sin VM que Windows pueda paginar: el control
+# equivalente es la memoria disponible y el swap en uso de /proc/meminfo. Ahí solo AVISA, no frena la corrida.
+MIN_FREE_GB="${MIN_FREE_GB:-2}"
+if command -v powershell.exe >/dev/null 2>&1; then HOST_KIND=windows; else HOST_KIND=linux; fi
+host_memory() {   # imprime: disponible_MB|compresion_MB|paginacion_o_swap_MB|vmmemWSL_MB  (lo que no aplica: "-")
+  if [ "$HOST_KIND" = linux ]; then
+    awk '/^MemAvailable:/ { a = $2 } /^SwapTotal:/ { t = $2 } /^SwapFree:/ { f = $2 }
+         END { printf "%d|-|%d|-\n", a / 1024, (t - f) / 1024 }' /proc/meminfo 2>/dev/null || echo "-|-|-|-"
+    return
+  fi
+  powershell.exe -NoProfile -NonInteractive -Command '
+    $os = Get-CimInstance Win32_OperatingSystem
+    $ws = { param($n) [int]((Get-Process -Name $n -ErrorAction SilentlyContinue | Measure-Object WorkingSet64 -Sum).Sum / 1MB) }
+    $page = [int]((Get-CimInstance Win32_PageFileUsage | Measure-Object CurrentUsage -Sum).Sum)
+    "{0}|{1}|{2}|{3}" -f [int]($os.FreePhysicalMemory / 1KB), (& $ws "Memory Compression"), $page, (& $ws "vmmemWSL")' | tr -d '\r'
+}
+
+# --- Presión dentro de los contenedores (contadores acumulados del cgroup v2; se reporta la diferencia) ---
+# memory.events "max": veces que el contenedor chocó con su límite. *.pressure "total": microsegundos que algún
+# proceso estuvo frenado esperando memoria o CPU.
+PRESSURE_CONTAINERS="api outbox-relay notifications postgres rabbitmq"
+cgroup_snapshot() {   # imprime: contenedor|max|mem_some_us|mem_full_us|cpu_some_us
+  for c in $PRESSURE_CONTAINERS; do
+    docker exec "payments-service-$c-1" sh -c '
+      max=$(grep "^max " /sys/fs/cgroup/memory.events | cut -d" " -f2)
+      ms=$(grep "^some" /sys/fs/cgroup/memory.pressure | sed "s/.*total=//")
+      mf=$(grep "^full" /sys/fs/cgroup/memory.pressure | sed "s/.*total=//")
+      cs=$(grep "^some" /sys/fs/cgroup/cpu.pressure | sed "s/.*total=//")
+      echo "$max|$ms|$mf|$cs"' 2>/dev/null | sed "s/^/$c|/" || echo "$c|-|-|-|-"
+  done
+}
+
+HOST_BEFORE="$(host_memory)"
+FREE_MB="${HOST_BEFORE%%|*}"
+if [ "$HOST_KIND" = linux ] && [ "$FREE_MB" != "-" ] && [ "$FREE_MB" -lt $((MIN_FREE_GB * 1024)) ]; then
+  echo "AVISO: el host tiene ${FREE_MB} MB disponibles (menos de ${MIN_FREE_GB} GB). Se mide igual; revisá el swap en el informe." >&2
+elif [ "$FREE_MB" != "-" ] && [ "$FREE_MB" -lt $((MIN_FREE_GB * 1024)) ]; then
+  echo "NO SE MIDE: Windows tiene ${FREE_MB} MB libres (mínimo ${MIN_FREE_GB} GB)." >&2
+  echo "Con menos, Windows pagina la VM de Docker y los resultados no son comparables. Cerrá aplicaciones y repetí." >&2
+  IFS="|" read -r _ COMP PAGE VMMEM <<< "$HOST_BEFORE"
+  echo "Memory Compression: ${COMP} MB, paginación en uso: ${PAGE} MB, vmmemWSL: ${VMMEM} MB" >&2
+  exit 2
+fi
+
+echo "== $RUN_ID"
+echo "0) Host ($HOST_KIND): disponible|compresión|paginación o swap|vmmemWSL (MB) = $HOST_BEFORE"
+echo "1) Datos: tablas vacías y las mismas 101 cuentas"
+compose exec -T postgres psql -q -U payments -d payments -v ON_ERROR_STOP=1 < "$ROOT/load/reset.sql"
+compose exec -T postgres psql -q -U payments -d notifications -v ON_ERROR_STOP=1 \
+  -c "TRUNCATE processed_messages, notifications;" -c "VACUUM ANALYZE;"
+for q in notifications.payment-events notifications.payment-events.dlq; do
+  compose exec -T rabbitmq rabbitmqctl -q purge_queue "$q" >/dev/null 2>&1 || true
+done
+
+echo "2) JVM nuevas: reinicio de API, relay y notificaciones"
+compose restart api outbox-relay notifications >/dev/null 2>&1
+for _ in $(seq 1 90); do
+  curl -fsS http://localhost:8082/actuator/health >/dev/null 2>&1 \
+    && curl -fsS http://localhost:8081/actuator/health >/dev/null 2>&1 && break
+  sleep 2
+done
+curl -fsS http://localhost:8082/actuator/health >/dev/null || { echo "La API no arrancó" >&2; exit 1; }
+
+echo "3) Grafana apagada durante la medición (solo dibuja: las trazas van a Tempo y las métricas a Prometheus)"
+compose stop grafana >/dev/null 2>&1 || true
+trap 'compose start grafana >/dev/null 2>&1 || true' EXIT
+CGROUP_BEFORE="$(cgroup_snapshot)"
+
+echo "   Muestreo de docker stats durante la corrida"
+STATS="$OUT/$RUN_ID-stats.txt"; : > "$STATS"
+( while true; do
+    now=$(date +%s)
+    docker stats --no-stream --format "{{.Name}}|{{.MemUsage}}|{{.CPUPerc}}" | sed "s/^/$now|/" >> "$STATS"
+    sleep 3
+  done ) &
+SAMPLER=$!
+trap 'kill $SAMPLER 2>/dev/null || true; compose start grafana >/dev/null 2>&1 || true' EXIT
+
+START=$(date +%s)
+echo "4) k6 ($K6_IMAGE) dentro de la red de Compose: $SCRIPT"
+docker run --rm --network "$NETWORK" \
+  -v "$HOST_ROOT/load:/scripts:ro" -v "$HOST_ROOT/load/results:/results" \
+  -e RUN_ID="$RUN_ID" -e API=http://api:8080 ${RATES:+-e RATES="$RATES"} ${STEP_SECONDS:+-e STEP_SECONDS="$STEP_SECONDS"} \
+  ${VUS:+-e VUS="$VUS"} ${BASE_RATE:+-e BASE_RATE="$BASE_RATE"} \
+  "$K6_IMAGE" run --quiet /scripts/"$SCRIPT" | tee "$OUT/$RUN_ID-k6.txt"
+END=$(date +%s)
+sleep 6   # una lectura más de Prometheus con el final de la corrida
+kill $SAMPLER 2>/dev/null || true
+CGROUP_AFTER="$(cgroup_snapshot)"
+HOST_AFTER="$(host_memory)"
+compose start grafana >/dev/null 2>&1 || true
+trap - EXIT
+# Eventos OOM de TODA la corrida (incluido el calentamiento), consultados al final con una ventana cerrada: un
+# "docker events" abierto en segundo plano no muere con kill en Git Bash y dejaba la terminal colgada.
+docker events --since "$((START - 120))" --until "$(date +%s)" --filter event=oom \
+  --format '{{.Time}} {{.Actor.Attributes.name}} OOM' > "$OUT/$RUN_ID-oom.txt" 2>/dev/null || true
+
+MEASURED_FROM=$((START + WARMUP))
+WINDOW=$((END - MEASURED_FROM))
+
+{
+  echo "# $RUN_ID"
+  echo
+  echo "Medido desde el segundo $WARMUP (después del calentamiento) hasta el final: ${WINDOW} s."
+  echo
+  echo "## Memoria y CPU por contenedor (docker stats, cada ~3 s)"
+  echo
+  echo "| Contenedor | Memoria media | Memoria máx | Límite | CPU media | CPU máx |"
+  echo "|---|---:|---:|---:|---:|---:|"
+  awk -F'|' -v from="$MEASURED_FROM" '
+    $1 >= from {
+      split($3, a, " / "); v = a[1]; m = v + 0
+      if (v ~ /GiB/) m *= 1024; else if (v ~ /KiB/) m /= 1024; else if (v ~ /[0-9]B$/ && v !~ /MiB/) m /= 1048576
+      c = $4; gsub("%", "", c); c += 0
+      name = $2; sub("payments-service-", "", name); sub("-1$", "", name)
+      n[name]++; ms[name] += m; cs[name] += c; lim[name] = a[2]
+      if (m > mm[name]) mm[name] = m
+      if (c > cm[name]) cm[name] = c
+    }
+    END { for (k in n) printf "| %s | %.0f MiB | %.0f MiB | %s | %.0f %% | %.0f %% |\n", k, ms[k]/n[k], mm[k], lim[k], cs[k]/n[k], cm[k] }
+  ' "$STATS" | sort -t'|' -k4 -r
+  echo
+  echo "CPU de docker stats: 100 % = un núcleo entero (la máquina tiene 6)."
+  echo
+  echo "## JVM de la API, pool de conexiones e hilos (Prometheus, máximo en la ventana medida)"
+  echo
+  echo "| Métrica | Valor |"
+  echo "|---|---:|"
+  q() {   # $1 = etiqueta, $2 = PromQL, $3 = divisor, $4 = unidad
+    local v
+    v=$(curl -sS -G "$PROM/api/v1/query" --data-urlencode "query=$2" --data-urlencode "time=$END" \
+      | grep -o '"value":\[[^]]*\]' | head -1 | sed -E 's/.*,"([^"]*)"\]/\1/' || true)
+    if [ -z "$v" ] || [ "$v" = "NaN" ]; then echo "| $1 | - |"; else awk -v v="$v" -v d="$3" -v u="$4" -v l="$1" 'BEGIN { printf "| %s | %.1f %s |\n", l, v / d, u }'; fi
+  }
+  R="[${WINDOW}s]"
+  SUB="[${WINDOW}s:5s]"   # subconsulta: el máximo de una suma necesita evaluar la suma cada 5 s
+  A='job="payments-api"'
+  q "Heap usado (máx)" "max_over_time(sum(jvm_memory_used_bytes{$A,area=\"heap\"})${SUB})" 1048576 MiB
+  q "Heap reservado / committed (máx)" "max_over_time(sum(jvm_memory_committed_bytes{$A,area=\"heap\"})${SUB})" 1048576 MiB
+  q "Heap máximo permitido (-Xmx efectivo)" "sum(jvm_memory_max_bytes{$A,area=\"heap\"})" 1048576 MiB
+  q "Metaspace usado (máx)" "max_over_time(jvm_memory_used_bytes{$A,id=\"Metaspace\"}${R})" 1048576 MiB
+  q "Compressed Class Space (máx)" "max_over_time(jvm_memory_used_bytes{$A,id=\"Compressed Class Space\"}${R})" 1048576 MiB
+  q "Code cache (máx)" "max_over_time(sum(jvm_memory_used_bytes{$A,id=~\"CodeHeap.*\"})${SUB})" 1048576 MiB
+  q "Buffers directos (máx)" "max_over_time(sum(jvm_buffer_memory_used_bytes{$A})${SUB})" 1048576 MiB
+  q "Hilos vivos (máx)" "max_over_time(jvm_threads_live_threads{$A}${R})" 1 ""
+  q "Tomcat: hilos ocupados (máx)" "max_over_time(tomcat_threads_busy_threads{$A}${R})" 1 ""
+  q "Pool: conexiones activas (máx)" "max_over_time(hikaricp_connections_active{$A}${R})" 1 ""
+  q "Pool: hilos esperando conexión (máx)" "max_over_time(hikaricp_connections_pending{$A}${R})" 1 ""
+  q "Pool: tamaño máximo" "max(hikaricp_connections_max{$A})" 1 ""
+  q "Pool: espera media por conexión" "sum(rate(hikaricp_connections_acquire_seconds_sum{$A}${R})) / sum(rate(hikaricp_connections_acquire_seconds_count{$A}${R}))" 0.001 ms
+  q "CPU del proceso de la API (máx, 1 = todos los núcleos)" "max_over_time(process_cpu_usage{$A}${R})" 1 ""
+  q "GC: tiempo en pausa por segundo (media)" "sum(rate(jvm_gc_pause_seconds_sum{$A}${R}))" 0.001 "ms/s"
+  q "Outbox: pendientes (máx)" "max_over_time(outbox_events_pending${R})" 1 ""
+  q "Outbox: antigüedad del más viejo (máx)" "max_over_time(outbox_oldest_pending_age_seconds${R})" 1 s
+  echo
+  echo "## Presión durante toda la corrida (cgroup v2, diferencia entre el inicio y el final)"
+  echo
+  echo "| Contenedor | Choques con el límite de memoria | Frenado por memoria (algún proceso) | Frenado por memoria (todos) | Frenado por CPU |"
+  echo "|---|---:|---:|---:|---:|"
+  paste -d'|' <(echo "$CGROUP_BEFORE") <(echo "$CGROUP_AFTER") | awk -F'|' '
+    function d(a, b) { return (a == "-" || b == "-") ? "-" : b - a }
+    function ms(a, b) { return (a == "-" || b == "-") ? "-" : sprintf("%.0f ms", (b - a) / 1000) }
+    { printf "| %s | %s | %s | %s | %s |\n", $1, d($2, $7), ms($3, $8), ms($4, $9), ms($5, $10) }'
+  echo
+  echo "## Memoria del host ($HOST_KIND, MB)"
+  echo
+  echo "| Momento | Disponible | Memory Compression (Windows) | Paginación (Windows) o swap (Linux) en uso | vmmemWSL: RAM física de la VM (Windows) |"
+  echo "|---|---:|---:|---:|---:|"
+  echo "| Inicio | $(echo "$HOST_BEFORE" | sed 's/|/ | /g') |"
+  echo "| Final | $(echo "$HOST_AFTER" | sed 's/|/ | /g') |"
+  echo
+  echo "Dashboard de esta corrida: http://localhost:3000/d/payments-overview?from=$((START * 1000))&to=$((END * 1000))"
+  echo
+  echo "## OOM y reinicios"
+  echo
+  for c in api outbox-relay notifications postgres rabbitmq prometheus tempo; do
+    docker inspect "payments-service-$c-1" --format "- $c: OOMKilled={{.State.OOMKilled}}, reinicios={{.RestartCount}}, estado={{.State.Status}}"
+  done
+  if [ -s "$OUT/$RUN_ID-oom.txt" ]; then echo; echo "Eventos OOM durante la corrida:"; sed 's/^/- /' "$OUT/$RUN_ID-oom.txt"; else echo "- Eventos OOM durante la corrida: ninguno"; fi
+  if [ "$SCENARIO" = hot ]; then
+    echo
+    echo "## Invariante de la cuenta caliente (contra la base)"
+    echo
+    compose exec -T postgres psql -q -t -A -U payments -d payments -c "
+      SELECT 'pagos desde la 999: ' || count(*) || ', saldo esperado: ' || (1000000000000000 - coalesce(sum(p.amount), 0))
+             || ', saldo real: ' || (SELECT balance FROM accounts WHERE id = '00000000-0000-0000-0000-000000000999')
+             || CASE WHEN (1000000000000000 - coalesce(sum(p.amount), 0))
+                        = (SELECT balance FROM accounts WHERE id = '00000000-0000-0000-0000-000000000999')
+                     THEN ' -> CUMPLE' ELSE ' -> NO CUMPLE' END
+      FROM payments p WHERE p.source_account_id = '00000000-0000-0000-0000-000000000999';"
+  fi
+} > "$INFRA"
+
+echo
+cat "$INFRA"
+echo
+echo "Resultados: load/results/$RUN_ID-*"

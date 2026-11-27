@@ -1,0 +1,87 @@
+name: Carga (k6, manual)
+
+# Pruebas de carga con k6 en un runner de GitHub. Solo se lanzan a mano (Actions -> "Carga (k6, manual)" -> Run workflow):
+# no corren en cada push ni en los PR. Se mide aquí y no en la máquina de desarrollo porque esa tiene 7,4 GB de RAM y
+# Windows paginaba la VM de Docker, lo que volvía incomparables las corridas (ver docs/rendimiento.md).
+on:
+  workflow_dispatch:
+    inputs:
+      corridas:
+        description: "Cuántas veces repetir el barrido (todas en el mismo runner, una detrás de otra)"
+        default: "3"
+      escalones:
+        description: "Pagos por segundo de cada escalón, separados por coma"
+        default: "10,25,50,75,100"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: carga
+  cancel-in-progress: false
+
+jobs:
+  barrido:
+    name: Barrido de carga (${{ inputs.corridas }} corridas)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Hardware del runner
+        run: |
+          mkdir -p load/results
+          {
+            echo "# Hardware del runner"
+            echo "fecha (UTC): $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "runner: ${RUNNER_NAME:-?} (${RUNNER_OS:-?}, ${RUNNER_ARCH:-?})"
+            echo; echo "## nproc"; nproc
+            echo; echo "## lscpu"; lscpu
+            echo; echo "## free -h"; free -h
+            echo; echo "## uname -a"; uname -a
+            echo; echo "## docker"; docker version --format 'cliente {{.Client.Version}}, servidor {{.Server.Version}}'
+          } | tee load/results/hardware.txt
+
+      # Los mismos límites de memoria que en la máquina de desarrollo (docker-compose.yml): la API sigue con 512 MiB.
+      - name: Construir imágenes y levantar el stack
+        run: docker compose up -d --build --wait --wait-timeout 420
+
+      - name: Descargar k6
+        run: docker pull -q grafana/k6:1.8.3
+
+      - name: Barridos
+        env:
+          RATES: ${{ inputs.escalones }}
+        run: |
+          for i in $(seq 1 "${{ inputs.corridas }}"); do
+            ./scripts/load-test.sh sweep "corrida$i"
+          done
+
+      - name: Resumen en la página de la corrida
+        if: always()
+        run: |
+          {
+            echo "## Barridos de carga"
+            echo
+            echo '```'; grep -E "^(Model name|CPU\(s\)|Mem):" -h load/results/hardware.txt <(free -h) 2>/dev/null || true; echo '```'
+            for f in load/results/*-sweep.md; do
+              [ -e "$f" ] || continue
+              echo; echo "### $(basename "$f" .md)"; echo; cat "$f"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Subir los datos crudos
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: carga-${{ github.run_id }}
+          path: load/results/
+          retention-days: 30
+
+      - name: Logs si algo falló
+        if: failure()
+        run: docker compose logs --tail 200
+
+      - name: Apagar
+        if: always()
+        run: docker compose down -v

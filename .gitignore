@@ -3,3 +3,6 @@
 
 # Archivos temporales del navegador de Playwright (capturas de la documentación)
 .playwright-mcp/
+
+# Resultados crudos de las pruebas de carga (lo que vale se resume en docs/rendimiento.md)
+load/results/

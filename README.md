@@ -47,6 +47,7 @@ y verificable de las defensas contra cada uno de esos problemas:
 | **Mensajería** | **RabbitMQ 3.13 (Spring AMQP): exchange `topic`, confirmaciones del publicador, DLQ** |
 | API docs | springdoc-openapi (Swagger UI) en `payments-service` |
 | Pruebas | JUnit 5, Mockito, Testcontainers (PostgreSQL y RabbitMQ reales), Awaitility |
+| **Observabilidad** | **OpenTelemetry (agente Java), Prometheus, Grafana y Tempo** |
 | Operación | Docker, Docker Compose, GitHub Actions |
 
 ## Arquitectura
@@ -140,6 +141,68 @@ o `payment.failed`. El `messageId` de AMQP es el `eventId`, y es lo que el consu
 La cola `notifications.payment-events` (declarada por el consumidor, no por el productor) se enlaza al exchange con `payment.#`.
 Los campos nuevos se pueden agregar sin romper al consumidor (los desconocidos se ignoran); un cambio incompatible exige subir `version`.
 
+## Observabilidad
+
+Cada pago deja **una sola traza** que cruza los tres procesos: la API (HTTP, base y fila del outbox), el relay (lee el outbox y publica)
+y el consumidor (RabbitMQ y la notificación). Los agentes de OpenTelemetry la envían a Tempo; Grafana la muestra junto a las métricas que Prometheus
+lee de `/actuator/prometheus` y del plugin de RabbitMQ.
+
+```mermaid
+flowchart LR
+    subgraph APPS ["Procesos (agente Java de OpenTelemetry)"]
+        API["payments-api"]
+        RELAY["payments-relay"]
+        N["notifications-service"]
+    end
+    API -- "traceparent guardado<br/>en outbox_events" --> RELAY
+    RELAY -- "traceparent en<br/>headers AMQP" --> N
+    APPS -- "trazas OTLP/HTTP" --> TEMPO[("Tempo")]
+    PROM[("Prometheus")] -- "lee cada 5 s<br/>/actuator/prometheus" --> API
+    PROM -- "lee" --> N
+    PROM -- "lee :15692<br/>colas y DLQ" --> MQ{{"RabbitMQ"}}
+    G["Grafana<br/>dashboard versionado"] --> PROM
+    G --> TEMPO
+```
+
+**La traza de un pago en Tempo** (47 spans, 3 servicios, una sola raíz). Arriba la petición `POST /payments` con sus consultas y el commit;
+debajo, `outbox relay payment.created` del relay como hijo de esa petición; dentro, la publicación a RabbitMQ y, dentro de esta, el consumo en
+`notifications-service`:
+
+![Traza de un pago en Tempo: API, relay y consumidor en la misma traza](docs/img/p1-traza-tempo.png)
+
+**El dashboard** ([`observability/grafana/dashboards/payments-overview.json`](observability/grafana/dashboards/payments-overview.json)), con tráfico de demostración
+de 4 clientes en paralelo, uno de cada diez pagos sin saldo (los 422 del panel de errores):
+
+![Dashboard de Grafana: pagos por segundo, latencia p50/p95/p99, errores, outbox y DLQ](docs/img/p1-dashboard.png)
+
+| Panel | Consulta (PromQL, simplificada) |
+|---|---|
+| Pagos por segundo | `sum(rate(payments_accepted_total[1m]))`: contador que sube solo después del commit |
+| Latencia p50/p95/p99 de `POST /payments` | `histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{uri="/payments"}[1m])))` |
+| Errores por código | `sum by (status) (rate(http_server_requests_seconds_count{status=~"4..\|5.."}[1m]))` |
+| Outbox | `outbox_events_pending` y `outbox_oldest_pending_age_seconds` (gauges que consultan el índice parcial de pendientes) |
+| DLQ | `rabbitmq_detailed_queue_messages{queue="notifications.payment-events.dlq"}` |
+
+`scripts/verify-trace.sh <paymentId>` busca en Tempo, con TraceQL, la traza de ese pago y exige spans de los tres procesos. En CI corre después de la prueba de humo.
+
+**Memoria medida** con `docker stats` en la máquina de desarrollo: Windows 11, Ryzen 5 4500U, 7,4 GB de RAM, Docker Desktop con 3,5 GB.
+
+| Contenedor | Reposo | Pico durante la prueba de humo | Límite |
+|---|---:|---:|---:|
+| api | 441 MiB | 450 MiB | 512 MiB |
+| notifications | 382 MiB | 398 MiB | 512 MiB |
+| outbox-relay | 317 MiB | 343 MiB | 512 MiB |
+| grafana | 283 MiB | 294 MiB | 512 MiB |
+| rabbitmq | 140 MiB | 189 MiB | — |
+| tempo | 106 MiB | 108 MiB | 512 MiB |
+| prometheus | 106 MiB | 106 MiB | 384 MiB |
+| postgres | 96 MiB | 97 MiB | — |
+| **Total** | **1.871 MiB** | **1.984 MiB** | |
+
+Las JVM ocupan casi todo su límite porque el heap se dimensiona al 75 % del contenedor y la JVM no lo devuelve; no es una fuga.
+Grafana empezó con 384 MiB y no alcanzó: al dibujar el dashboard con tráfico tardaba minutos en responder (el kernel lo frenó contra su límite
+millones de veces), así que quedó en 512 MiB. Con 512 MiB y el dashboard abierto durante el tráfico de demostración llegó a 362 MiB y respondió sin demoras.
+
 ## Cómo correrlo
 
 Requisitos: **Docker** (con Compose). Para compilar y probar en local: **JDK 21** (cada servicio trae su wrapper `mvnw`, que descarga Maven).
@@ -148,17 +211,20 @@ Requisitos: **Docker** (con Compose). Para compilar y probar en local: **JDK 21*
 docker compose up --build
 ```
 
-Levanta todo el sistema: PostgreSQL (con una base por servicio), RabbitMQ, la API, el relay del outbox y el servicio de notificaciones.
-Cada servicio espera a que sus dependencias estén sanas, y Flyway crea los esquemas.
+Levanta todo el sistema: PostgreSQL (con una base por servicio), RabbitMQ, la API, el relay del outbox, el servicio de notificaciones
+y la observabilidad (Prometheus, Grafana y Tempo). Cada servicio espera a que sus dependencias estén sanas, y Flyway crea los esquemas.
 
 | Qué | Dónde |
 |---|---|
-| API de pagos (Swagger UI) | http://localhost:8080/swagger-ui.html |
-| OpenAPI JSON | http://localhost:8080/v3/api-docs |
-| Salud de la API (Actuator) | http://localhost:8080/actuator/health |
+| API de pagos (Swagger UI) | http://localhost:8082/swagger-ui.html |
+| OpenAPI JSON | http://localhost:8082/v3/api-docs |
+| Salud de la API (Actuator) | http://localhost:8082/actuator/health |
 | Notificaciones de un pago | `http://localhost:8081/notifications?paymentId=<id>` |
 | Salud de notificaciones | http://localhost:8081/actuator/health |
 | Consola de RabbitMQ | http://localhost:15672 (usuario `payments`, contraseña `payments`) |
+| **Grafana** (dashboard "Payments: visión general" y trazas en Explore → Tempo) | http://localhost:3000 (entra sin login como Viewer; admin: `admin`/`admin`) |
+| Prometheus | http://localhost:9090 |
+| API de Tempo | http://localhost:3200 |
 
 > Si ya habías levantado una versión anterior, recrear los volúmenes con `docker compose down -v`: el script que crea la base
 > `notifications` solo se ejecuta la primera vez que PostgreSQL inicializa su volumen.
@@ -176,20 +242,20 @@ notificación `payment.confirmed`, reenvía el mismo webhook y comprueba que **n
 
 ```bash
 # 1) Dos cuentas (montos en CENTAVOS: 100000 = 1.000,00 CRC)
-A=$(curl -s -X POST localhost:8080/accounts -H 'Content-Type: application/json' \
+A=$(curl -s -X POST localhost:8082/accounts -H 'Content-Type: application/json' \
   -d '{"ownerName":"Ana","currency":"CRC","initialBalance":100000}' | sed -E 's/.*"id":"([^"]+)".*/\1/')
-B=$(curl -s -X POST localhost:8080/accounts -H 'Content-Type: application/json' \
+B=$(curl -s -X POST localhost:8082/accounts -H 'Content-Type: application/json' \
   -d '{"ownerName":"Beto","currency":"CRC","initialBalance":0}' | sed -E 's/.*"id":"([^"]+)".*/\1/')
 
 # 2) Un pago idempotente: repetir este comando devuelve el MISMO pago y no vuelve a cobrar
-curl -si -X POST localhost:8080/payments -H 'Content-Type: application/json' -H 'Idempotency-Key: demo-1' \
+curl -si -X POST localhost:8082/payments -H 'Content-Type: application/json' -H 'Idempotency-Key: demo-1' \
   -d "{\"sourceAccountId\":\"$A\",\"destinationAccountId\":\"$B\",\"amount\":25000,\"currency\":\"CRC\"}"
 
 # 3) Confirmación del proveedor (simulado): firmar el cuerpo EXACTO con el secreto compartido
 PAYMENT_ID=<id devuelto en el paso 2>
 BODY="{\"eventId\":\"evt-1\",\"type\":\"payment.confirmed\",\"paymentId\":\"$PAYMENT_ID\"}"
 SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "dev-only-secret-change-me" -hex | sed 's/^.* //')
-curl -s -X POST localhost:8080/webhooks/provider -H 'Content-Type: application/json' \
+curl -s -X POST localhost:8082/webhooks/provider -H 'Content-Type: application/json' \
   -H "X-Signature: sha256=$SIG" -d "$BODY"
 
 # 4) Las notificaciones llegan solas (outbox -> relay -> RabbitMQ -> notifications-service)
@@ -201,11 +267,11 @@ Los secretos de desarrollo vienen de `.env.example` (copiarlo a `.env` para camb
 ### Pruebas
 
 ```bash
-cd payments-service && ./mvnw verify        # 87 pruebas (PostgreSQL y RabbitMQ reales con Testcontainers; requiere Docker)
+cd payments-service && ./mvnw verify        # 94 pruebas (PostgreSQL y RabbitMQ reales con Testcontainers; requiere Docker)
 cd notifications-service && ./mvnw verify   # 9 pruebas (PostgreSQL y RabbitMQ reales)
 ```
 
-**Total: 96 pruebas** (87 de payments-service y 9 de notifications-service).
+**Total: 103 pruebas** (94 de payments-service y 9 de notifications-service).
 
 | Tipo | Qué cubre |
 |---|---|
@@ -218,6 +284,7 @@ cd notifications-service && ./mvnw verify   # 9 pruebas (PostgreSQL y RabbitMQ r
 | Relay (RabbitMQ real) | publica y marca como publicado, respeta el orden, sin cola enlazada el evento queda pendiente y sale cuando aparece un consumidor, dos relays simultáneos publican cada evento una sola vez; con Mockito: nack, mensaje devuelto, sin confirmación y broker caído dejan el evento pendiente |
 | Consumidor (RabbitMQ real) | notifica una vez aunque el mensaje llegue dos veces o diez a la vez, mensajes inválidos a la DLQ, un fallo al notificar deshace la reclamación y el mensaje se procesa al reentregarlo |
 | De punta a punta (`smoke-test.sh`, también en CI) | pago → outbox → relay → RabbitMQ → notificación, y el webhook reenviado no duplica |
+| Observabilidad | el `traceparent` se guarda con el evento y el relay publica dentro de un span hijo (SDK de OTel en memoria); `/actuator/prometheus` expone las métricas del dashboard; un pago rechazado no se cuenta; en CI, `verify-trace.sh` exige en Tempo una traza con spans de API, relay y consumidor |
 
 > Las pruebas críticas se validaron con **mutaciones**: al quitar `@Lock(PESSIMISTIC_WRITE)` fallan las 6 pruebas de concurrencia;
 > al quitar el bloqueo de filas del relay falla la de dos relays; al romper el chequeo de duplicados del consumidor fallan sus pruebas.
@@ -225,7 +292,7 @@ cd notifications-service && ./mvnw verify   # 9 pruebas (PostgreSQL y RabbitMQ r
 
 ## Endpoints
 
-**payments-service** (`:8080`)
+**payments-service** (`:8082` en Compose; `:8080` dentro del contenedor)
 
 | Método y ruta | Descripción | Respuestas |
 |---|---|---|
@@ -347,8 +414,11 @@ Esto es un **proyecto de portafolio**, no un sistema listo para producción. Sin
 - **Un solo nodo de RabbitMQ y un solo PostgreSQL**, sin réplicas ni alta disponibilidad. El contrato del evento no tiene pruebas de contrato entre servicios (cada uno prueba su copia).
 - **Escalabilidad no demostrada.** El bloqueo por fila serializa los pagos de una misma cuenta (una cuenta muy activa es un cuello de botella). Las pruebas de concurrencia corren contra una sola
   instancia de la aplicación; con varias instancias la corrección se apoya en la base de datos, pero eso no está probado aquí.
-- **Observabilidad mínima:** solo `/actuator/health`; sin métricas, trazas distribuidas entre servicios ni limitación de tasa (*rate limiting*).
-- **Configuración de desarrollo:** `docker-compose.yml` expone PostgreSQL y RabbitMQ con contraseñas por defecto y el secreto del webhook tiene un valor de desarrollo. No usar así fuera de una máquina local.
+- **Observabilidad sin alertas ni logs centralizados.** Hay métricas, dashboard y trazas de punta a punta, pero no hay reglas de alerta (Alertmanager) ni logs en un backend
+  (siguen en `docker compose logs`). Las trazas viven en el contenedor de Tempo y se pierden al recrearlo. Sin OpenTelemetry Collector: los agentes exportan directo a Tempo.
+  Se trazan el 100 % de las peticiones (sin muestreo). Tampoco hay limitación de tasa (*rate limiting*).
+- **Configuración de desarrollo:** `docker-compose.yml` expone PostgreSQL y RabbitMQ con contraseñas por defecto, el secreto del webhook tiene un valor de desarrollo,
+  Grafana deja entrar sin login como Viewer y `/actuator/prometheus` no pide credenciales. No usar así fuera de una máquina local.
 - **Versión de Spring Boot:** el proyecto usa Spring Boot **3.5.16**, la última línea 3.x, tal como se pidió. Spring Initializr ya solo ofrece la línea 4.x, así que migrar es el siguiente paso natural.
 - **No hay listados ni paginación**, ni historial de cuentas, ni endpoint para consultar el ledger (se verifica en las pruebas con SQL).
 
@@ -359,6 +429,8 @@ docker-compose.yml                 orquesta todo: PostgreSQL, RabbitMQ, API, rel
 .env.example                       valores de desarrollo
 docker/postgres/                   script que crea la base "notifications" (una base por servicio)
 scripts/smoke-test.sh              prueba de punta a punta (también corre en CI)
+scripts/verify-trace.sh            comprueba en Tempo que la traza del pago cruza API, relay y consumidor (CI)
+observability/                     Prometheus, Tempo y Grafana (fuentes de datos y dashboard versionado en JSON)
 docs/guia-de-estudio.md            guía para entender y explicar cada pieza (con comparación con NestJS)
 payments-service/                  proyecto Maven independiente (Dockerfile y mvnw propios)
   src/main/java/cr/portfolio/payments/
@@ -367,7 +439,8 @@ payments-service/                  proyecto Maven independiente (Dockerfile y mv
     service/      PaymentService, IdempotentPaymentService, WebhookService, OutboxService, OutboxPublisher, AccountLocks, SignatureVerifier
     web/          controllers, DTOs, WebhookRequestReader y ApiExceptionHandler (ProblemDetail)
     config/       propiedades del webhook y del outbox, OpenAPI, exchange de RabbitMQ
-  src/main/resources/db/migration/   migraciones Flyway (V1 esquema, V2 outbox)
+    observability/ OutboxTracing (la traza cruza el outbox), OutboxMetrics (gauges del outbox)
+  src/main/resources/db/migration/   migraciones Flyway (V1 esquema, V2 outbox, V3 traceparent del outbox)
   src/test/java/…                    pruebas unitarias y de integración (Testcontainers)
 notifications-service/             segundo proyecto Maven, independiente
   src/main/java/cr/portfolio/notifications/

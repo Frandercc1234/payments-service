@@ -1,0 +1,23 @@
+global:
+  scrape_interval: 5s          # corto para ver las pruebas de carga casi en vivo; en producción suele ser 15-30 s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: payments-api
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["api:8080"]
+
+  - job_name: notifications-service
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["notifications:8080"]
+
+  # Plugin rabbitmq_prometheus. El endpoint /metrics agrega todo el nodo; las métricas POR COLA (para la DLQ)
+  # salen de /metrics/detailed con la familia queue_coarse_metrics.
+  - job_name: rabbitmq-queues
+    metrics_path: /metrics/detailed
+    params:
+      family: ["queue_coarse_metrics"]
+    static_configs:
+      - targets: ["rabbitmq:15692"]

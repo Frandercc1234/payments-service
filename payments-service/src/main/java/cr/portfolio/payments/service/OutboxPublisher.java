@@ -2,7 +2,9 @@ package cr.portfolio.payments.service;
 
 import cr.portfolio.payments.config.OutboxProperties;
 import cr.portfolio.payments.domain.OutboxEvent;
+import cr.portfolio.payments.observability.OutboxTracing;
 import cr.portfolio.payments.repository.OutboxEventRepository;
+import io.opentelemetry.api.trace.StatusCode;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.concurrent.ExecutionException;
@@ -34,11 +36,14 @@ public class OutboxPublisher {
     private final OutboxEventRepository outbox;
     private final RabbitTemplate rabbit;
     private final OutboxProperties properties;
+    private final OutboxTracing tracing;
 
-    public OutboxPublisher(OutboxEventRepository outbox, RabbitTemplate rabbit, OutboxProperties properties) {
+    public OutboxPublisher(OutboxEventRepository outbox, RabbitTemplate rabbit, OutboxProperties properties,
+            OutboxTracing tracing) {
         this.outbox = outbox;
         this.rabbit = rabbit;
         this.properties = properties;
+        this.tracing = tracing;
     }
 
     /**
@@ -52,7 +57,7 @@ public class OutboxPublisher {
         int published = 0;
         for (OutboxEvent event : batch) {
             try {
-                send(event);
+                sendTraced(event);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 break;
@@ -65,6 +70,24 @@ public class OutboxPublisher {
             published++;
         }
         return published;
+    }
+
+    /**
+     * Publica dentro de un span hijo de la petición original: el agente de OpenTelemetry crea el span de
+     * publicación de RabbitMQ debajo de este y mete el contexto en los headers AMQP, y así el consumidor
+     * continúa la misma traza.
+     */
+    private void sendTraced(OutboxEvent event) throws InterruptedException, ExecutionException, TimeoutException {
+        var span = tracing.startPublishSpan(event);
+        try (var ignored = span.makeCurrent()) {
+            send(event);
+        } catch (InterruptedException | ExecutionException | TimeoutException | RuntimeException e) {
+            span.recordException(e);
+            span.setStatus(StatusCode.ERROR, "el evento queda pendiente");
+            throw e;
+        } finally {
+            span.end();
+        }
     }
 
     private void send(OutboxEvent event) throws InterruptedException, ExecutionException, TimeoutException {

@@ -34,11 +34,19 @@ management:
   endpoints:
     web:
       exposure:
-        include: health,info
+        include: health,info,prometheus   # /actuator/prometheus: lo lee Prometheus (solo dentro de la red de Docker)
   endpoint:
     health:
       probes:
         enabled: true
+  metrics:
+    tags:
+      application: ${spring.application.name}
+    distribution:
+      # Histograma con cubetas: permite calcular p50/p95/p99 en Prometheus y sumarlo entre instancias
+      # (un percentil precalculado en cada instancia no se puede promediar).
+      percentiles-histogram:
+        http.server.requests: true
 
 # Secreto compartido con el proveedor simulado. Solo para desarrollo: en cualquier otro entorno va por variable de entorno.
 app:

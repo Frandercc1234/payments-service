@@ -41,16 +41,28 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Construir imágenes y levantar todo el stack (PostgreSQL, RabbitMQ, API, relay, notificaciones)
+      - name: Construir imágenes y levantar todo el stack (servicios, PostgreSQL, RabbitMQ, Prometheus, Grafana, Tempo)
         run: docker compose up -d --build --wait --wait-timeout 420
 
       - name: Comprobar /actuator/health de los dos servicios
         run: |
-          curl --fail --silent --show-error http://localhost:8080/actuator/health
+          curl --fail --silent --show-error http://localhost:8082/actuator/health
           curl --fail --silent --show-error http://localhost:8081/actuator/health
 
       - name: Prueba de humo de punta a punta (pago, outbox, RabbitMQ, notificación)
-        run: ./scripts/smoke-test.sh
+        run: SMOKE_PAYMENT_ID_FILE=/tmp/smoke-payment-id ./scripts/smoke-test.sh
+
+      - name: La traza del pago cruza API, relay y consumidor (Tempo)
+        run: ./scripts/verify-trace.sh "$(cat /tmp/smoke-payment-id)"
+
+      - name: Prometheus lee las métricas del dashboard
+        run: |
+          for q in payments_accepted_total outbox_events_pending rabbitmq_detailed_queue_messages; do
+            if ! curl -fsS -G http://localhost:9090/api/v1/query --data-urlencode "query=$q" | grep -q '"result":\[{'; then
+              echo "FALLO: Prometheus no tiene $q"; exit 1
+            fi
+            echo "ok: $q"
+          done
 
       - name: Logs si algo falló
         if: failure()

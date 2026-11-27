@@ -1,2 +1,5 @@
 # Secretos locales (copiar .env.example a .env)
 .env
+
+# Archivos temporales del navegador de Playwright (capturas de la documentación)
+.playwright-mcp/

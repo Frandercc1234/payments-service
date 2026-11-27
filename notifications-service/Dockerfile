@@ -29,6 +29,12 @@ USER app
 
 COPY --from=build /workspace/target/app.jar app.jar
 
+# Agente Java de OpenTelemetry: instrumenta Spring MVC, JDBC y RabbitMQ sin tocar el código y propaga el
+# contexto de la traza entre servicios. Versión fija y suma de verificación: el build falla si el archivo cambia.
+ADD --chmod=644 --checksum=sha256:da44154cea128257779c8a782b9651fd7c0c6aa177cd3810f9a867ac8509555d     https://github.com/open-telemetry/opentelemetry-java-instrumentation/releases/download/v2.34.0/opentelemetry-javaagent.jar     /app/opentelemetry-javaagent.jar
+
 EXPOSE 8080
-ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75"
+ENV JAVA_TOOL_OPTIONS="-XX:MaxRAMPercentage=75 -javaagent:/app/opentelemetry-javaagent.jar"
+# Sin exportador por defecto: la imagen corre igual sin Tempo. Docker Compose (o Kubernetes) activa el envío.
+ENV OTEL_TRACES_EXPORTER=none     OTEL_METRICS_EXPORTER=none     OTEL_LOGS_EXPORTER=none
 ENTRYPOINT ["java", "-jar", "app.jar"]

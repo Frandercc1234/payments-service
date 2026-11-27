@@ -440,6 +440,85 @@ de la cola, igual en ambos. El patrón "reclamar el id y crear el efecto en una 
 
 ---
 
+## 14. Observabilidad: OpenTelemetry, Prometheus, Grafana y Tempo
+
+**Lo nuevo, explicado desde cero.**
+- **Los tres "pilares".** *Métricas*: números agregados en el tiempo (pagos por segundo, p95). Son baratas y sirven para alertar. *Trazas*: el recorrido de **una**
+  petición por todos los procesos, con la duración de cada tramo. Sirven para saber *dónde* se va el tiempo o *dónde* falló. *Logs*: el detalle de cada evento.
+  Aquí hay métricas y trazas; los logs siguen en la salida estándar de cada contenedor.
+- **Traza y span.** Una traza es un árbol de *spans*. Cada span es una operación con inicio, fin, atributos y un padre. Todos los spans de una traza comparten el
+  `trace-id` (32 caracteres hex). Entre procesos el contexto viaja en el header W3C `traceparent`: `00-<trace-id>-<span-id del padre>-<flags>`.
+- **OpenTelemetry (OTel)** es el estándar abierto para producir esos datos: una API, SDKs y el protocolo OTLP. No guarda nada; **exporta** a un backend.
+  El **agente Java** es un `.jar` que se engancha a la JVM con `-javaagent` y modifica las clases al cargarlas. Así crea spans para Spring MVC, JDBC y RabbitMQ,
+  y propaga el `traceparent` en HTTP y en los headers AMQP, sin tocar el código.
+- **Prometheus** es una base de series de tiempo que va a buscar (*pull*, "scrape") las métricas a cada servicio cada pocos segundos. Se consulta con PromQL.
+- **Tempo** guarda trazas y las busca con TraceQL. **Grafana** es la pantalla: dibuja dashboards con datos de Prometheus y muestra las trazas de Tempo.
+
+**Qué hace en este proyecto.** Un pago deja **una sola traza** que cruza tres procesos: `payments-api` (HTTP, base, fila del outbox) → `payments-relay` (lee el outbox y
+publica) → RabbitMQ → `notifications-service` (consume y escribe la notificación). Además hay un dashboard con pagos por segundo, latencia p50/p95/p99, errores,
+eventos pendientes en el outbox y mensajes en la DLQ.
+
+**Dónde.**
+- `payments-service/Dockerfile` y `notifications-service/Dockerfile`: descargan el agente (versión fija y `--checksum`) y lo activan en `JAVA_TOOL_OPTIONS`. Por
+  defecto no exportan nada (`OTEL_TRACES_EXPORTER=none`); `docker-compose.yml` lo activa con el ancla `x-otel`.
+- `observability/OutboxTracing.java`: guarda el `traceparent` con el evento y abre el span del relay como hijo. Migración `V3__outbox_trace_context.sql`.
+- `service/OutboxPublisher.java` (`sendTraced`): publica con ese span activo, y así el agente cuelga debajo el span de RabbitMQ.
+- `observability/OutboxMetrics.java` (gauges del outbox) y `service/PaymentService.java` (contador `payments.accepted` (no `payments.created`: el cliente de Prometheus reserva el sufijo `_created`), solo después del commit).
+- `observability/` en la raíz: `prometheus/prometheus.yml`, `tempo/tempo.yaml`, `grafana/provisioning/` y `grafana/dashboards/payments-overview.json`.
+- `scripts/verify-trace.sh`: busca en Tempo la traza del pago de la prueba de humo y comprueba que tiene spans de los tres procesos. Corre en CI.
+- Pruebas: `OutboxTracingTest` (SDK de OTel en memoria) y `MetricsIntegrationTest`.
+
+**El problema difícil: la traza se corta en el outbox.** El agente propaga el contexto cuando una llamada sale de un proceso y entra en otro (HTTP, AMQP). El outbox no es
+una llamada: la API escribe una fila y **termina**; segundos después, **otro proceso** la lee. Ningún header viaja. La solución es tratar la fila como un mensaje más:
+1. Al escribir el evento, `OutboxTracing.currentTraceParent()` guarda el `traceparent` del span activo en la columna `trace_parent`.
+2. El relay lo lee y abre `outbox relay payment.created` con ese padre. Mientras ese span está activo publica, y el agente crea el span de RabbitMQ como hijo y mete
+   el contexto en los headers AMQP.
+3. El consumidor lo extrae (también lo hace el agente) y continúa la misma traza.
+
+El span del relay lleva el atributo `outbox.wait_ms`: cuánto esperó el evento en la tabla. Esa latencia no se ve en ningún otro lado.
+
+**Decisiones y alternativas descartadas.**
+- *Span hijo* en lugar de *span link*. Un link (relación "causado por" entre dos trazas distintas) es lo que recomienda OTel para mensajería por lotes, porque un lote
+  tiene muchos padres. Aquí cada evento se publica dentro de su propio span, así que hay un padre claro, y el hijo da lo que se pidió: una sola traza de punta a punta. El costo
+  es que la traza "dura" lo que el evento esperó en el outbox.
+- *Sin OpenTelemetry Collector.* Lo normal en producción es un Collector entre los servicios y los backends (reintentos, muestreo, cambiar de backend sin redeploy). En una
+  máquina con 3,5 GB para Docker, los agentes exportan directo a Tempo por OTLP/HTTP. Agregarlo es cambiar una URL.
+- *Métricas con Micrometer y Prometheus (pull), no por OTLP (push).* Spring Boot ya mide HTTP, el pool de conexiones y la JVM con Micrometer, y Prometheus es el estándar
+  de facto. El agente exporta solo trazas (`OTEL_METRICS_EXPORTER=none`) para no medir lo mismo dos veces.
+- *Formato W3C fijo en la base.* `OutboxTracing` usa `W3CTraceContextPropagator` directamente, no los propagadores configurados: lo guardado tiene que poder leerse aunque cambie la configuración.
+- *Relay sin trazas del sondeo.* El relay consulta el outbox cada 500 ms. Con el agente completo, cada consulta vacía sería una traza nueva. En el relay se apagan las
+  instrumentaciones de `@Scheduled`, JDBC, Hibernate y Spring Data (variables `OTEL_INSTRUMENTATION_*_ENABLED`): solo se traza la publicación.
+- *Histograma, no percentiles calculados en la app.* Con `percentiles-histogram` la app expone cubetas y Prometheus calcula p95 con `histogram_quantile`. Un percentil
+  calculado en cada instancia no se puede promediar entre instancias; las cubetas sí se suman.
+
+**Cómo se compara con NestJS.** En Node se usa `@opentelemetry/auto-instrumentations-node` cargado con `--require` antes de la app: es el equivalente del `-javaagent`.
+Para métricas, `prom-client` con un endpoint `/metrics` cumple el papel de Micrometer y `/actuator/prometheus`.
+
+**Preguntas de entrevista.**
+1. *¿Qué diferencia hay entre una métrica y una traza? ¿Cuándo mirás cada una?*
+   La métrica dice *que* algo pasa ("el p95 subió a 800 ms") y es barata de guardar y alertar. La traza dice *dónde* y *por qué* en una petición concreta ("700 ms esperando el bloqueo de la cuenta").
+   El flujo típico: la alerta salta por la métrica, y buscás trazas lentas de ese momento.
+2. *¿Cómo se propaga una traza entre dos servicios?*
+   En el header W3C `traceparent`, que lleva el trace-id y el id del span padre. El agente lo inyecta al salir (HTTP, AMQP) y lo extrae al entrar. Si un salto no lleva headers, como una
+   tabla, hay que guardarlo y restaurarlo a mano: es lo que hace este proyecto con el outbox.
+3. *¿Por qué el outbox rompe la traza y cómo lo resolviste?* Ver arriba: la columna `trace_parent` y el span hijo en el relay. La alternativa era un span link.
+4. *¿Por qué p95 y p99 y no el promedio?*
+   El promedio esconde la cola. Si 95 de 100 pagos tardan 20 ms y 5 tardan 2 s, el promedio da unos 120 ms y no describe a nadie. El p99 dice cómo le va al 1 % peor, y en un sistema
+   con muchas llamadas por usuario ese 1 % le toca a casi todos.
+5. *¿Qué medirías para saber que el outbox está sano?*
+   Cuántos eventos están pendientes y la antigüedad del más viejo. Si crecen y no bajan, el relay está caído o el broker no acepta, aunque la API responda bien. Las dos son gauges
+   que Prometheus lee cada 5 s, con consultas que usan el índice parcial de pendientes.
+6. *¿Por qué el contador de pagos se incrementa después del commit?*
+   Si se incrementara dentro de la transacción y el commit fallara, el panel mostraría un pago que no existe. `TransactionSynchronization.afterCommit` lo cuenta solo cuando es real.
+7. *¿Qué pasa si Tempo está caído?*
+   Nada para el negocio: el agente exporta en segundo plano, con un buffer acotado, y descarta lo que no puede enviar. Se pierden trazas, no pagos. Por eso la imagen arranca con el exportador
+   apagado y el stack lo activa.
+8. *¿Por qué un Collector en producción?*
+   Desacopla las apps del backend: reintentos y buffer centralizados, muestreo por cola (*tail sampling*: guardar solo las trazas lentas o con error) y quitar datos sensibles antes de exportar.
+   Aquí se omitió por memoria.
+
+---
+
 ## Piezas complementarias
 
 - **Libro mayor de doble entrada** (`domain/LedgerEntry.java`, tabla `ledger_entries`): cada pago escribe un débito y un crédito; una

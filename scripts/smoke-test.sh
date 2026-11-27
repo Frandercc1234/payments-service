@@ -4,7 +4,7 @@
 # Requiere: curl, openssl. Uso: ./scripts/smoke-test.sh
 set -euo pipefail
 
-API="${API:-http://localhost:8080}"
+API="${API:-http://localhost:8082}"
 NOTIF="${NOTIF:-http://localhost:8081}"
 SECRET="${WEBHOOK_SECRET:-dev-only-secret-change-me}"
 JSON='Content-Type: application/json'
@@ -28,6 +28,8 @@ B=$(curl -fsS -X POST "$API/accounts" -H "$JSON" -d '{"ownerName":"Beto","curren
 PID=$(curl -fsS -X POST "$API/payments" -H "$JSON" -H "Idempotency-Key: smoke-$(date +%s)-$RANDOM" \
   -d "{\"sourceAccountId\":\"$A\",\"destinationAccountId\":\"$B\",\"amount\":25000,\"currency\":\"CRC\"}" | id_of)
 echo "   pago $PID"
+# Para encadenar otras verificaciones (p. ej. scripts/verify-trace.sh en CI) con el mismo pago.
+if [ -n "${SMOKE_PAYMENT_ID_FILE:-}" ]; then echo "$PID" > "$SMOKE_PAYMENT_ID_FILE"; fi
 
 echo "2) Esperar la notificación payment.created (outbox -> relay -> RabbitMQ -> consumidor)"
 wait_for_notifications 1

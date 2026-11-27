@@ -7,9 +7,13 @@ import cr.portfolio.payments.domain.Money;
 import cr.portfolio.payments.domain.Payment;
 import cr.portfolio.payments.repository.LedgerEntryRepository;
 import cr.portfolio.payments.repository.PaymentRepository;
+import io.micrometer.core.instrument.Counter;
+import io.micrometer.core.instrument.MeterRegistry;
 import java.util.UUID;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 @Service
 public class PaymentService {
@@ -18,13 +22,17 @@ public class PaymentService {
     private final LedgerEntryRepository ledger;
     private final AccountLocks locks;
     private final OutboxService outbox;
+    private final Counter created;
 
     public PaymentService(PaymentRepository payments, LedgerEntryRepository ledger, AccountLocks locks,
-            OutboxService outbox) {
+            OutboxService outbox, MeterRegistry metrics) {
         this.payments = payments;
         this.ledger = ledger;
         this.locks = locks;
         this.outbox = outbox;
+        this.created = Counter.builder("payments.accepted")
+                .description("Pagos creados (confirmados en la base; las repeticiones idempotentes no cuentan)")
+                .register(metrics);
     }
 
     /**
@@ -44,7 +52,18 @@ public class PaymentService {
         ledger.save(LedgerEntry.of(payment.getId(), sourceId, Direction.DEBIT, EntryKind.PAYMENT, money));
         ledger.save(LedgerEntry.of(payment.getId(), destinationId, Direction.CREDIT, EntryKind.PAYMENT, money));
         outbox.record(PaymentEventType.CREATED, payment);   // misma transacción: pago y evento, los dos o ninguno
+        countAfterCommit();
         return payment;
+    }
+
+    /** Se cuenta solo si el COMMIT sale bien: un pago que hace rollback no existe y no debe aparecer en el panel. */
+    private void countAfterCommit() {
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                created.increment();
+            }
+        });
     }
 
     @Transactional(readOnly = true)

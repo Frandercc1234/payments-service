@@ -1,3 +1,12 @@
+# Límites de memoria: la máquina de desarrollo tiene 7,4 GB y Docker Desktop recibe la mitad. Cada JVM tiene
+# 512 MB (heap = 75 % de eso); el total del stack queda por debajo de 3 GB (medido: ver README).
+x-otel: &otel
+  # El agente Java exporta las trazas por OTLP/HTTP directo a Tempo. Métricas y logs no van por OTLP:
+  # las métricas las lee Prometheus de /actuator/prometheus y los logs quedan en la salida estándar.
+  OTEL_TRACES_EXPORTER: otlp
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://tempo:4318
+  OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+
 services:
   postgres:
     image: postgres:16-alpine
@@ -27,6 +36,7 @@ services:
     ports:
       - "5672:5672"      # AMQP
       - "15672:15672"    # consola web: http://localhost:15672
+    # 15692 (plugin rabbitmq_prometheus, activo en la imagen oficial) queda solo dentro de la red: lo lee Prometheus.
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 5s
@@ -45,8 +55,11 @@ services:
       DB_USER: payments
       DB_PASSWORD: ${DB_PASSWORD:-payments}
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-dev-only-secret-change-me}
+      <<: *otel
+      OTEL_SERVICE_NAME: payments-api
     ports:
-      - "8080:8080"
+      - "8082:8080"      # en el host 8082 (el 8080 suele estar ocupado); dentro de la red sigue siendo api:8080
+    mem_limit: 512m
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health | grep -q '\"status\":\"UP\"'"]
       interval: 5s
@@ -73,6 +86,16 @@ services:
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: payments
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-payments}
+      <<: *otel
+      OTEL_SERVICE_NAME: payments-relay
+      # El relay consulta el outbox cada 500 ms: sin esto, cada consulta vacía sería una traza nueva y Tempo
+      # se llenaría de ruido. Se trazan solo las publicaciones (span manual + RabbitMQ), no el sondeo.
+      OTEL_INSTRUMENTATION_SPRING_SCHEDULING_ENABLED: "false"
+      OTEL_INSTRUMENTATION_JDBC_ENABLED: "false"
+      OTEL_INSTRUMENTATION_JDBC_DATASOURCE_ENABLED: "false"
+      OTEL_INSTRUMENTATION_HIBERNATE_ENABLED: "false"
+      OTEL_INSTRUMENTATION_SPRING_DATA_ENABLED: "false"
+    mem_limit: 512m
 
   notifications:
     build: ./notifications-service
@@ -88,14 +111,59 @@ services:
       RABBITMQ_HOST: rabbitmq
       RABBITMQ_USER: payments
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-payments}
+      <<: *otel
+      OTEL_SERVICE_NAME: notifications-service
     ports:
       - "8081:8080"
+    mem_limit: 512m
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health | grep -q '\"status\":\"UP\"'"]
       interval: 5s
       timeout: 3s
       retries: 20
       start_period: 20s
+
+  # ---- Observabilidad ----
+  tempo:
+    image: grafana/tempo:2.10.10
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ./observability/tempo/tempo.yaml:/etc/tempo.yaml:ro
+    ports:
+      - "3200:3200"      # API de Tempo (búsqueda de trazas)
+    mem_limit: 512m
+
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=2d
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    mem_limit: 384m
+
+  grafana:
+    image: grafana/grafana:13.0.14
+    depends_on: [prometheus, tempo]
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      # Solo para el entorno local: se entra sin login como Viewer y se puede usar Explore para ver trazas.
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_VIEWERS_CAN_EDIT: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/payments-overview.json
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports:
+      - "3000:3000"      # http://localhost:3000
+    # Con 384 MB Grafana 13 se ahogaba contra su propio límite al dibujar el dashboard (memory.events "max" en
+    # millones, respuestas de minutos). 512 MB lo deja holgado; medido: ver README.
+    mem_limit: 512m
 
 volumes:
   pgdata:

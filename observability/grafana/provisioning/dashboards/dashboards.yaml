@@ -1,0 +1,11 @@
+# Carga los dashboards versionados en observability/grafana/dashboards. Editarlos en la interfaz no los cambia
+# en el repo: el cambio se exporta como JSON y se commitea.
+apiVersion: 1
+
+providers:
+  - name: payments
+    folder: Payments
+    type: file
+    allowUiUpdates: false
+    options:
+      path: /var/lib/grafana/dashboards

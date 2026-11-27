@@ -12,7 +12,9 @@ import static org.mockito.Mockito.when;
 
 import cr.portfolio.payments.config.OutboxProperties;
 import cr.portfolio.payments.domain.OutboxEvent;
+import cr.portfolio.payments.observability.OutboxTracing;
 import cr.portfolio.payments.repository.OutboxEventRepository;
+import io.opentelemetry.api.OpenTelemetry;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
@@ -34,7 +36,8 @@ class OutboxPublisherTest {
     private final OutboxEventRepository repo = mock(OutboxEventRepository.class);
     private final RabbitTemplate rabbit = mock(RabbitTemplate.class);
     private final OutboxPublisher publisher = new OutboxPublisher(repo, rabbit,
-            new OutboxProperties("payments.events", 50, Duration.ofSeconds(1), Duration.ofMillis(500)));
+            new OutboxProperties("payments.events", 50, Duration.ofSeconds(1), Duration.ofMillis(500)),
+            new OutboxTracing(OpenTelemetry.noop()));
 
     private static final Answer<Object> ACK = invocation -> {
         CorrelationData correlation = invocation.getArgument(3);

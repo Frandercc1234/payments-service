@@ -4,6 +4,7 @@ import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import cr.portfolio.payments.domain.OutboxEvent;
 import cr.portfolio.payments.domain.Payment;
+import cr.portfolio.payments.observability.OutboxTracing;
 import cr.portfolio.payments.repository.OutboxEventRepository;
 import java.time.Instant;
 import java.util.UUID;
@@ -21,10 +22,12 @@ public class OutboxService {
 
     private final OutboxEventRepository outbox;
     private final ObjectMapper json;
+    private final OutboxTracing tracing;
 
-    public OutboxService(OutboxEventRepository outbox, ObjectMapper json) {
+    public OutboxService(OutboxEventRepository outbox, ObjectMapper json, OutboxTracing tracing) {
         this.outbox = outbox;
         this.json = json;
+        this.tracing = tracing;
     }
 
     /**
@@ -37,7 +40,9 @@ public class OutboxService {
         var id = UUID.randomUUID();
         var now = Instant.now();
         var event = new PaymentEvent(id, PaymentEvent.CURRENT_VERSION, type.wire(), now, PaymentSnapshot.from(payment));
-        outbox.save(OutboxEvent.of(id, AGGREGATE_TYPE, payment.getId(), type.wire(), write(event), now));
+        var row = OutboxEvent.of(id, AGGREGATE_TYPE, payment.getId(), type.wire(), write(event), now);
+        row.attachTraceParent(tracing.currentTraceParent());   // para que el relay continúe esta misma traza
+        outbox.save(row);
     }
 
     private String write(PaymentEvent event) {

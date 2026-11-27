@@ -33,6 +33,10 @@ public class OutboxEvent {
     @Column(name = "published_at")
     private Instant publishedAt;
 
+    /** W3C traceparent de la petición que originó el evento (ver migración V3). Puede ser null. */
+    @Column(name = "trace_parent")
+    private String traceParent;
+
     protected OutboxEvent() {
         // requerido por JPA
     }
@@ -49,6 +53,10 @@ public class OutboxEvent {
         return event;
     }
 
+    public void attachTraceParent(String traceParent) {
+        this.traceParent = traceParent;
+    }
+
     public void markPublished(Instant when) {
         this.publishedAt = when;
     }
@@ -60,4 +68,5 @@ public class OutboxEvent {
     public String getPayload() { return payload; }
     public Instant getCreatedAt() { return createdAt; }
     public Instant getPublishedAt() { return publishedAt; }
+    public String getTraceParent() { return traceParent; }
 }

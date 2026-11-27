@@ -1,0 +1,13 @@
+# Variante de diagnóstico: sin los spans de Spring Data ni de Hibernate. Cada operación de base aparecía tres veces
+# anidada (repositorio, sesión de Hibernate y sentencia JDBC); quedan HTTP, JDBC (cada sentencia), RabbitMQ y el relay.
+x-menos-spans: &menos-spans
+  OTEL_INSTRUMENTATION_SPRING_DATA_ENABLED: "false"
+  OTEL_INSTRUMENTATION_HIBERNATE_ENABLED: "false"
+
+services:
+  api:
+    environment:
+      <<: *menos-spans
+  notifications:
+    environment:
+      <<: *menos-spans

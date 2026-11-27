@@ -1,0 +1,6 @@
+# Variante de diagnóstico: Tempo sabe cuánta memoria tiene. Sin GOMEMLIMIT el runtime de Go ignora el límite del cgroup
+# y, cerca del tope, puede quedarse recolectando basura sin parar. 450 MiB = ~88 % de los 512 MiB del contenedor.
+services:
+  tempo:
+    environment:
+      GOMEMLIMIT: 450MiB

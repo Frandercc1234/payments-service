@@ -6,33 +6,47 @@ name: Carga (k6, manual)
 on:
   workflow_dispatch:
     inputs:
+      escenario:
+        description: "sweep (barrido), constant (carga constante con umbral), spike (pico) o hot (cuenta caliente)"
+        default: "sweep"
+      variantes:
+        description: "Variantes a comparar, separadas por coma: base o archivos de load/variantes/ sin .yml (p. ej. base,gomemlimit)"
+        default: "base"
       corridas:
-        description: "Cuántas veces repetir el barrido (todas en el mismo runner, una detrás de otra)"
+        description: "Corridas por variante (todas en el mismo runner, una detrás de otra)"
         default: "5"
       escalones:
-        description: "Pagos por segundo de cada escalón, separados por coma"
+        description: "sweep: pagos por segundo de cada escalón, separados por coma"
         default: "10,25,50,75,100"
       segundos:
-        description: "Duración de cada escalón en segundos"
+        description: "sweep: duración de cada escalón; constant: duración del tramo medido (segundos)"
         default: "120"
+      tasa:
+        description: "constant: pagos por segundo; spike: tasa base (el pico es 5 veces esa tasa)"
+        default: "25"
+      calentamiento:
+        description: "constant: segundos de calentamiento a 5 pagos/s antes del tramo medido"
+        default: "30"
+      umbral:
+        description: "constant: p95 máxima en ms (vacío = sin umbral)"
+        default: ""
 
 permissions:
   contents: read
-
-# El override agrega señales para cruzar con la latencia (log de GC, métricas del agente, Prometheus cada 1 s) sin
-# cambiar ningún límite: ver load/compose.carga.yml.
-env:
-  COMPOSE_FILE: docker-compose.yml:load/compose.carga.yml
 
 concurrency:
   group: carga
   cancel-in-progress: false
 
 jobs:
-  barrido:
-    name: Barrido de carga (${{ inputs.corridas }} corridas)
+  carga:
+    name: ${{ inputs.escenario }} (${{ inputs.variantes }}, ${{ inputs.corridas }} corridas)
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 150
+    env:
+      # El override agrega señales para cruzar con la latencia (log de GC, métricas del agente, Prometheus cada 1 s) sin
+      # cambiar ningún límite: ver load/compose.carga.yml.
+      COMPOSE_FILE: docker-compose.yml:load/compose.carga.yml
     steps:
       - uses: actions/checkout@v7
 
@@ -57,23 +71,40 @@ jobs:
       - name: Descargar k6
         run: docker pull -q grafana/k6:1.8.3
 
-      - name: Barridos
+      - name: Corridas
         env:
           RATES: ${{ inputs.escalones }}
           STEP_SECONDS: ${{ inputs.segundos }}
+          SECONDS_MEASURED: ${{ inputs.segundos }}
+          RATE: ${{ inputs.tasa }}
+          BASE_RATE: ${{ inputs.tasa }}
+          WARMUP_SECONDS: ${{ inputs.calentamiento }}
+          THRESHOLD_P95_MS: ${{ inputs.umbral }}
         run: |
-          for i in $(seq 1 "${{ inputs.corridas }}"); do
-            ./scripts/load-test.sh sweep "corrida$i"
+          failed=""
+          for variant in $(echo "${{ inputs.variantes }}" | tr ',' ' '); do
+            if [ "$variant" = base ]; then
+              export COMPOSE_FILE=docker-compose.yml:load/compose.carga.yml
+            else
+              export COMPOSE_FILE=docker-compose.yml:load/compose.carga.yml:load/variantes/$variant.yml
+            fi
+            echo "::group::Variante $variant"
+            docker compose up -d --wait --wait-timeout 420   # recrea solo los servicios que cambian con la variante
+            for i in $(seq 1 "${{ inputs.corridas }}"); do
+              ./scripts/load-test.sh "${{ inputs.escenario }}" "$variant-$i" || failed="$failed $variant-$i"
+            done
+            echo "::endgroup::"
           done
+          if [ -n "$failed" ]; then echo "Corridas que no cumplieron el umbral (o fallaron):$failed"; exit 1; fi
 
       - name: Resumen en la página de la corrida
         if: always()
         run: |
           {
-            echo "## Barridos de carga"
+            echo "## ${{ inputs.escenario }}: ${{ inputs.variantes }}"
             echo
-            echo '```'; grep -E "^(Model name|CPU\(s\)|Mem):" -h load/results/hardware.txt <(free -h) 2>/dev/null || true; echo '```'
-            for f in load/results/*-sweep.md; do
+            echo '```'; grep -E "^(Model name|CPU\(s\)):" -h load/results/hardware.txt || true; echo '```'
+            for f in load/results/*-sweep.md load/results/*-constant.md load/results/*-spike.md load/results/*-hot.md; do
               [ -e "$f" ] || continue
               echo; echo "### $(basename "$f" .md)"; echo; cat "$f"
             done

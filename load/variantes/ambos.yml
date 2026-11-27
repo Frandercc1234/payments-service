@@ -1,0 +1,15 @@
+# Variante de diagnóstico: GOMEMLIMIT en Tempo y sin spans de Spring Data ni Hibernate (ver gomemlimit.yml y menos-spans.yml).
+x-menos-spans: &menos-spans
+  OTEL_INSTRUMENTATION_SPRING_DATA_ENABLED: "false"
+  OTEL_INSTRUMENTATION_HIBERNATE_ENABLED: "false"
+
+services:
+  tempo:
+    environment:
+      GOMEMLIMIT: 450MiB
+  api:
+    environment:
+      <<: *menos-spans
+  notifications:
+    environment:
+      <<: *menos-spans

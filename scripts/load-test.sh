@@ -3,18 +3,20 @@
 # para interpretarlo: latencias por tramo (k6), memoria y CPU por contenedor (docker stats), memoria de la JVM de la API,
 # pool de conexiones e hilos (Prometheus) y si algún contenedor murió por falta de memoria (OOM).
 #
-# Uso: ./scripts/load-test.sh <sweep|spike|hot> [etiqueta]
+# Uso: ./scripts/load-test.sh <sweep|constant|spike|hot> [etiqueta]
 # Requiere el stack levantado (docker compose up -d). Resultados en load/results/ (no se versionan).
 # ¡Borra los datos de las bases! Es solo para el entorno local de pruebas de carga.
+# Sale con el código de k6: distinto de 0 si un umbral (escenario constant con THRESHOLD_P95_MS) no se cumple.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1   # Git Bash en Windows: no convertir "/payments" ni "/results" en rutas de Windows
 
-SCENARIO="${1:?Uso: $0 <sweep|spike|hot> [etiqueta]}"
+SCENARIO="${1:?Uso: $0 <sweep|constant|spike|hot> [etiqueta]}"
 LABEL="${2:-}"
 case "$SCENARIO" in
-  sweep) SCRIPT=sweep.js;        WARMUP=100 ;;   # 90 s de calentamiento + 10 s de pausa
-  spike) SCRIPT=spike.js;        WARMUP=90 ;;
-  hot)   SCRIPT=hot-account.js;  WARMUP=70 ;;
+  sweep)    SCRIPT=sweep.js;        WARMUP=100 ;;   # 90 s de calentamiento + 10 s de pausa
+  constant) SCRIPT=constant.js;     WARMUP="${WARMUP_SECONDS:-30}" ;;
+  spike)    SCRIPT=spike.js;        WARMUP=90 ;;
+  hot)      SCRIPT=hot-account.js;  WARMUP=70 ;;
   *) echo "Escenario desconocido: $SCENARIO" >&2; exit 1 ;;
 esac
 
@@ -89,11 +91,15 @@ for q in notifications.payment-events notifications.payment-events.dlq; do
   compose exec -T rabbitmq rabbitmqctl -q purge_queue "$q" >/dev/null 2>&1 || true
 done
 
-echo "2) JVM nuevas: reinicio de API, relay y notificaciones"
+echo "2) JVM nuevas (API, relay y notificaciones) y Tempo vacío"
+# Tempo guarda las trazas de la corrida anterior (bloques y WAL en /tmp del contenedor): recrearlo hace que cada corrida
+# empiece igual. En la ronda de 5 barridos del 2026-11-27 Tempo se colgó en la corrida 2, después de que la 1 lo llenó.
+compose up -d --force-recreate --no-deps tempo >/dev/null 2>&1
 compose restart api outbox-relay notifications >/dev/null 2>&1
 for _ in $(seq 1 90); do
   curl -fsS http://localhost:8082/actuator/health >/dev/null 2>&1 \
-    && curl -fsS http://localhost:8081/actuator/health >/dev/null 2>&1 && break
+    && curl -fsS http://localhost:8081/actuator/health >/dev/null 2>&1 \
+    && curl -fsS http://localhost:3200/ready >/dev/null 2>&1 && break
   sleep 2
 done
 curl -fsS http://localhost:8082/actuator/health >/dev/null || { echo "La API no arrancó" >&2; exit 1; }
@@ -141,7 +147,16 @@ if [ "$HOST_KIND" = linux ] && [ -d /sys/fs/cgroup ]; then
     done ) &
   CG_SAMPLER=$!
 fi
-trap 'kill $SAMPLER $CG_SAMPLER 2>/dev/null || true; compose start grafana >/dev/null 2>&1 || true' EXIT
+# --- ¿Tempo responde? Cada segundo, /ready con un tiempo máximo de 2 s. Formato: epoch|código HTTP|segundos ---
+# Un Tempo colgado sigue "running" para Docker; esto muestra desde cuándo deja de contestar.
+TEMPO_READY="$OUT/$RUN_ID-tempo-ready.txt"; : > "$TEMPO_READY"
+( while true; do
+    r=$(curl -s -o /dev/null -m 2 -w '%{http_code}|%{time_total}' http://localhost:3200/ready 2>/dev/null || true)
+    echo "$(date +%s)|${r:-000|2}" >> "$TEMPO_READY"
+    sleep 1
+  done ) &
+READY_SAMPLER=$!
+trap 'kill $SAMPLER $CG_SAMPLER $READY_SAMPLER 2>/dev/null || true; compose start grafana >/dev/null 2>&1 || true' EXIT
 
 # k6 corre con un usuario sin privilegios: en Linux necesita permiso de escritura en la carpeta montada para dejar
 # sus resúmenes (*-sweep.md/json) y el CSV con la latencia de cada petición.
@@ -150,15 +165,19 @@ chmod a+rwx "$OUT" 2>/dev/null || true
 START=$(date +%s)
 echo "4) k6 ($K6_IMAGE) dentro de la red de Compose: $SCRIPT"
 # --out csv: una fila por petición con su hora (segundos), para cruzar las peticiones lentas con la línea de tiempo.
+set +e   # si un umbral falla, igual se junta todo y se escribe el informe; el código de k6 se devuelve al final
 docker run --rm --name carga-k6 --network "$NETWORK" \
   -v "$HOST_ROOT/load:/scripts:ro" -v "$HOST_ROOT/load/results:/results" \
   -e RUN_ID="$RUN_ID" -e API=http://api:8080 ${RATES:+-e RATES="$RATES"} ${STEP_SECONDS:+-e STEP_SECONDS="$STEP_SECONDS"} \
-  ${VUS:+-e VUS="$VUS"} ${BASE_RATE:+-e BASE_RATE="$BASE_RATE"} \
+  ${VUS:+-e VUS="$VUS"} ${BASE_RATE:+-e BASE_RATE="$BASE_RATE"} ${RATE:+-e RATE="$RATE"} ${SECONDS_MEASURED:+-e SECONDS="$SECONDS_MEASURED"} \
+  ${WARMUP_SECONDS:+-e WARMUP_SECONDS="$WARMUP_SECONDS"} ${THRESHOLD_P95_MS:+-e THRESHOLD_P95_MS="$THRESHOLD_P95_MS"} \
   "$K6_IMAGE" run --quiet --system-tags=status,scenario --out "csv=/results/$RUN_ID-k6.csv.gz" /scripts/"$SCRIPT" \
   | tee "$OUT/$RUN_ID-k6.txt"
+K6_EXIT=${PIPESTATUS[0]}
+set -e
 END=$(date +%s)
 sleep 6   # una lectura más de Prometheus con el final de la corrida
-kill $SAMPLER $CG_SAMPLER 2>/dev/null || true
+kill $SAMPLER $CG_SAMPLER $READY_SAMPLER 2>/dev/null || true
 
 # Log de GC de la API (solo existe con load/compose.carga.yml) y series de Prometheus segundo a segundo.
 docker cp payments-service-api-1:/tmp/gc.log "$HOST_ROOT/load/results/$RUN_ID-gc.log" >/dev/null 2>&1 || true
@@ -256,6 +275,14 @@ WINDOW=$((END - MEASURED_FROM))
   echo
   echo "Dashboard de esta corrida: http://localhost:3000/d/payments-overview?from=$((START * 1000))&to=$((END * 1000))"
   echo
+  echo "## ¿Tempo respondió? (/ready cada segundo, tiempo máximo 2 s)"
+  echo
+  awk -F'|' -v start="$START" '
+    { n++; if ($2 != "200") { bad++; if (!first) first = $1 - start } else if ($3 + 0 > 1) slow++ }
+    END { printf "- %d consultas, %d sin respuesta o con error, %d lentas (> 1 s)", n, bad, slow
+          if (bad) printf "; la primera falla fue en el segundo %d de la corrida", first
+          print "" }' "$TEMPO_READY"
+  echo
   echo "## OOM y reinicios"
   echo
   for c in api outbox-relay notifications postgres rabbitmq prometheus tempo; do
@@ -280,3 +307,5 @@ echo
 cat "$INFRA"
 echo
 echo "Resultados: load/results/$RUN_ID-*"
+
+exit "$K6_EXIT"

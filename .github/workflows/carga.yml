@@ -8,13 +8,21 @@ on:
     inputs:
       corridas:
         description: "Cuántas veces repetir el barrido (todas en el mismo runner, una detrás de otra)"
-        default: "3"
+        default: "5"
       escalones:
         description: "Pagos por segundo de cada escalón, separados por coma"
         default: "10,25,50,75,100"
+      segundos:
+        description: "Duración de cada escalón en segundos"
+        default: "120"
 
 permissions:
   contents: read
+
+# El override agrega señales para cruzar con la latencia (log de GC, métricas del agente, Prometheus cada 1 s) sin
+# cambiar ningún límite: ver load/compose.carga.yml.
+env:
+  COMPOSE_FILE: docker-compose.yml:load/compose.carga.yml
 
 concurrency:
   group: carga
@@ -52,6 +60,7 @@ jobs:
       - name: Barridos
         env:
           RATES: ${{ inputs.escalones }}
+          STEP_SECONDS: ${{ inputs.segundos }}
         run: |
           for i in $(seq 1 "${{ inputs.corridas }}"); do
             ./scripts/load-test.sh sweep "corrida$i"

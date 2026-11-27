@@ -111,18 +111,66 @@ STATS="$OUT/$RUN_ID-stats.txt"; : > "$STATS"
     sleep 3
   done ) &
 SAMPLER=$!
-trap 'kill $SAMPLER 2>/dev/null || true; compose start grafana >/dev/null 2>&1 || true' EXIT
+
+# --- CPU, memoria y presión de CPU por contenedor CADA SEGUNDO, leídas del cgroup desde el host (solo Linux) ---
+# docker stats cada 3 s es demasiado grueso para cruzar con ráfagas de latencia. Leer los archivos del cgroup desde el
+# host no lanza procesos dentro de los contenedores, así que casi no agrega carga.
+# Formato: epoch.nanos|contenedor|cpu_usage_usec|memory_current_bytes|cpu_pressure_some_total_usec
+CGROUP_SERIES="$OUT/$RUN_ID-cgroup.txt"; : > "$CGROUP_SERIES"
+CG_SAMPLER=""
+if [ "$HOST_KIND" = linux ] && [ -d /sys/fs/cgroup ]; then
+  ( declare -A path
+    while true; do
+      now=$(date +%s.%N)
+      for c in api outbox-relay notifications postgres rabbitmq tempo prometheus carga-k6; do
+        if [ -z "${path[$c]:-}" ]; then
+          name="payments-service-$c-1"; [ "$c" = carga-k6 ] && name=carga-k6
+          id=$(docker inspect -f '{{.Id}}' "$name" 2>/dev/null || true)
+          for p in "/sys/fs/cgroup/system.slice/docker-$id.scope" "/sys/fs/cgroup/docker/$id"; do
+            [ -n "$id" ] && [ -d "$p" ] && path[$c]="$p" && break
+          done
+        fi
+        p="${path[$c]:-}"
+        [ -n "$p" ] && [ -r "$p/cpu.stat" ] || continue
+        u=$(awk '/^usage_usec/ { print $2 }' "$p/cpu.stat")
+        m=$(cat "$p/memory.current" 2>/dev/null || echo -)
+        s=$(sed -n 's/^some.*total=//p' "$p/cpu.pressure" 2>/dev/null || echo -)
+        echo "$now|$c|$u|$m|$s"
+      done >> "$CGROUP_SERIES"
+      sleep 1
+    done ) &
+  CG_SAMPLER=$!
+fi
+trap 'kill $SAMPLER $CG_SAMPLER 2>/dev/null || true; compose start grafana >/dev/null 2>&1 || true' EXIT
+
+# k6 corre con un usuario sin privilegios: en Linux necesita permiso de escritura en la carpeta montada para dejar
+# sus resúmenes (*-sweep.md/json) y el CSV con la latencia de cada petición.
+chmod a+rwx "$OUT" 2>/dev/null || true
 
 START=$(date +%s)
 echo "4) k6 ($K6_IMAGE) dentro de la red de Compose: $SCRIPT"
-docker run --rm --network "$NETWORK" \
+# --out csv: una fila por petición con su hora (segundos), para cruzar las peticiones lentas con la línea de tiempo.
+docker run --rm --name carga-k6 --network "$NETWORK" \
   -v "$HOST_ROOT/load:/scripts:ro" -v "$HOST_ROOT/load/results:/results" \
   -e RUN_ID="$RUN_ID" -e API=http://api:8080 ${RATES:+-e RATES="$RATES"} ${STEP_SECONDS:+-e STEP_SECONDS="$STEP_SECONDS"} \
   ${VUS:+-e VUS="$VUS"} ${BASE_RATE:+-e BASE_RATE="$BASE_RATE"} \
-  "$K6_IMAGE" run --quiet /scripts/"$SCRIPT" | tee "$OUT/$RUN_ID-k6.txt"
+  "$K6_IMAGE" run --quiet --system-tags=status,scenario --out "csv=/results/$RUN_ID-k6.csv.gz" /scripts/"$SCRIPT" \
+  | tee "$OUT/$RUN_ID-k6.txt"
 END=$(date +%s)
 sleep 6   # una lectura más de Prometheus con el final de la corrida
-kill $SAMPLER 2>/dev/null || true
+kill $SAMPLER $CG_SAMPLER 2>/dev/null || true
+
+# Log de GC de la API (solo existe con load/compose.carga.yml) y series de Prometheus segundo a segundo.
+docker cp payments-service-api-1:/tmp/gc.log "$HOST_ROOT/load/results/$RUN_ID-gc.log" >/dev/null 2>&1 || true
+prom_range() {   # $1 = nombre del archivo, $2 = PromQL
+  curl -sS -G "$PROM/api/v1/query_range" --data-urlencode "query=$2" --data-urlencode "start=$START" \
+    --data-urlencode "end=$END" --data-urlencode "step=1" > "$OUT/$RUN_ID-prom-$1.json" 2>/dev/null || true
+}
+prom_range hikari-pending 'hikaricp_connections_pending{job="payments-api"}'
+prom_range hikari-active 'hikaricp_connections_active{job="payments-api"}'
+prom_range tomcat-busy 'tomcat_threads_busy_threads{job="payments-api"}'
+prom_range spans-agent '{job="otel-agent", __name__=~"(?i).*(processedspans|span_processor|exporter|queuesize|spans).*"}'
+prom_range spans-tempo '{job="tempo", __name__=~"tempo_(distributor_spans_received_total|discarded_spans_total|ingester_live_traces)"}'
 CGROUP_AFTER="$(cgroup_snapshot)"
 HOST_AFTER="$(host_memory)"
 compose start grafana >/dev/null 2>&1 || true

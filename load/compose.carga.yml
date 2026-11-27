@@ -1,0 +1,31 @@
+# Override SOLO para las pruebas de carga (workflow "Carga"): agrega señales para cruzar con las ráfagas lentas.
+# No cambia ningún límite de memoria ni de CPU: las corridas siguen siendo comparables con las de docker-compose.yml.
+# Uso: COMPOSE_FILE=docker-compose.yml:load/compose.carga.yml docker compose up -d
+#
+# Costo: el log de GC y el exportador de métricas del agente agregan un poco de trabajo a las JVM; Prometheus lee
+# la API cada 1 s. Es diagnóstico, por eso no está en la configuración normal.
+x-agent-metrics: &agent-metrics
+  # El agente publica sus propias métricas en :9464, entre ellas los spans que el procesador por lotes descartó
+  # (cola llena) y los que el exportador no pudo mandar a Tempo.
+  OTEL_METRICS_EXPORTER: prometheus
+  OTEL_EXPORTER_PROMETHEUS_PORT: "9464"
+  OTEL_EXPORTER_PROMETHEUS_HOST: 0.0.0.0   # por defecto escucha solo en localhost y Prometheus (otro contenedor) no llega
+
+services:
+  api:
+    environment:
+      <<: *agent-metrics
+      # Cada pausa de GC y cada safepoint con su hora: para ver si las peticiones lentas coinciden con una pausa de la JVM.
+      JDK_JAVA_OPTIONS: "-Xlog:gc,safepoint:file=/tmp/gc.log:time,uptimemillis,level,tags"
+
+  outbox-relay:
+    environment:
+      <<: *agent-metrics
+
+  notifications:
+    environment:
+      <<: *agent-metrics
+
+  prometheus:
+    volumes:
+      - ./load/prometheus-carga.yml:/etc/prometheus/prometheus.yml:ro

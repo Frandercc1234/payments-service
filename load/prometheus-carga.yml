@@ -1,0 +1,36 @@
+# Configuración de Prometheus para las pruebas de carga (la monta load/compose.carga.yml).
+# La API se lee cada 1 s para tener el pool de conexiones y los hilos segundo a segundo; el resto como siempre.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: payments-api
+    scrape_interval: 1s
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["api:8080"]
+
+  - job_name: notifications-service
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["notifications:8080"]
+
+  - job_name: rabbitmq-queues
+    metrics_path: /metrics/detailed
+    params:
+      family: ["queue_coarse_metrics"]
+    static_configs:
+      - targets: ["rabbitmq:15692"]
+
+  # Métricas propias del agente de OpenTelemetry: spans procesados, descartados y exportados.
+  - job_name: otel-agent
+    scrape_interval: 1s
+    static_configs:
+      - targets: ["api:9464", "outbox-relay:9464", "notifications:9464"]
+
+  # Tempo: spans recibidos y descartados del lado del servidor.
+  - job_name: tempo
+    scrape_interval: 1s
+    static_configs:
+      - targets: ["tempo:3200"]

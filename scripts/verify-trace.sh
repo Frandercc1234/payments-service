@@ -7,8 +7,9 @@ set -euo pipefail
 TEMPO="${TEMPO:-http://localhost:3200}"
 PID="${1:?Uso: $0 <paymentId>}"
 
-# TraceQL: trazas que contienen el span del relay de ESTE pago y, además, spans de la API y del consumidor.
-QUERY="{ span.payment.id = \"$PID\" } && { resource.service.name = \"payments-api\" } && { resource.service.name = \"notifications-service\" }"
+# TraceQL: la traza que contiene el span del relay que publicó el payment.created de ESTE pago y, además, spans de la API
+# y del consumidor. Se filtra por el nombre del span porque el mismo pago tiene otra traza (la del webhook payment.confirmed).
+QUERY="{ span.payment.id = \"$PID\" && name = \"outbox relay payment.created\" } && { resource.service.name = \"payments-api\" } && { resource.service.name = \"notifications-service\" }"
 
 echo "Buscando en Tempo la traza del pago $PID"
 TRACE_ID=""

@@ -7,9 +7,14 @@ set -euo pipefail
 TEMPO="${TEMPO:-http://localhost:3200}"
 PID="${1:?Uso: $0 <paymentId>}"
 
-# TraceQL: la traza que contiene el span del relay que publicó el payment.created de ESTE pago y, además, spans de la API
-# y del consumidor. Se filtra por el nombre del span porque el mismo pago tiene otra traza (la del webhook payment.confirmed).
-QUERY="{ span.payment.id = \"$PID\" && name = \"outbox relay payment.created\" } && { resource.service.name = \"payments-api\" } && { resource.service.name = \"notifications-service\" }"
+# 1) Se busca SOLO el span del relay que publicó el payment.created de ESTE pago (el mismo pago tiene otra traza, la del
+#    webhook payment.confirmed). 2) Se pide la traza COMPLETA por su id y ahí se exigen los tres procesos y los tramos.
+#
+# No se usa una búsqueda "{relay} && {api} && {consumidor}": Tempo evalúa la búsqueda por bloques, y si el evento esperó
+# en el outbox más que el tiempo en que Tempo cierra una traza inactiva (~10 s; p. ej. con el relay todavía arrancando),
+# los spans de la API quedan en otro bloque y la búsqueda no los ve juntos aunque la traza esté completa. Pasó en CI con
+# outbox.wait_ms=15524. Pedir la traza por id junta todos los bloques.
+QUERY="{ span.payment.id = \"$PID\" && name = \"outbox relay payment.created\" }"
 
 echo "Buscando en Tempo la traza del pago $PID"
 TRACE_ID=""
@@ -20,7 +25,26 @@ for _ in $(seq 1 30); do
   sleep 2
 done
 if [ -z "$TRACE_ID" ]; then
-  echo "FALLO: no hay en Tempo una traza que una API, relay y consumidor para el pago $PID" >&2
+  echo "FALLO: Tempo no tiene el span del relay que publicó el payment.created del pago $PID" >&2
+  # Diagnóstico: qué parte de la consulta no aparece. Si el span del relay existe pero no comparte traza con la API,
+  # el traceparent no llegó al outbox; si no existe, el relay no exportó (o no publicó).
+  diag() {
+    local n
+    n=$(curl -sS -G "$TEMPO/api/search" --data-urlencode "q=$2" --data-urlencode "limit=20" | grep -o '"traceID"' | wc -l)
+    echo "   $1: $n traza(s)" >&2
+  }
+  diag "span del relay de este pago (payment.created)" "{ span.payment.id = \"$PID\" && name = \"outbox relay payment.created\" }"
+  diag "cualquier span con este payment.id" "{ span.payment.id = \"$PID\" }"
+  diag "trazas con spans de payments-api" "{ resource.service.name = \"payments-api\" }"
+  diag "trazas con spans de payments-relay" "{ resource.service.name = \"payments-relay\" }"
+  diag "trazas con spans de notifications-service" "{ resource.service.name = \"notifications-service\" }"
+  RELAY_TRACE=$(curl -sS -G "$TEMPO/api/search" --data-urlencode "q={ span.payment.id = \"$PID\" && name = \"outbox relay payment.created\" }" \
+    --data-urlencode "limit=1" | grep -o '"traceID":"[0-9a-f]*"' | head -1 | sed -E 's/.*"([0-9a-f]+)"$/\1/' || true)
+  if [ -n "$RELAY_TRACE" ]; then
+    echo "   servicios en la traza del relay ($RELAY_TRACE):" >&2
+    curl -sS -H 'Accept: application/json' "$TEMPO/api/traces/$RELAY_TRACE" \
+      | grep -o '"stringValue":"\(payments-api\|payments-relay\|notifications-service\)"' | sort | uniq -c | sed 's/^/     /' >&2
+  fi
   exit 1
 fi
 

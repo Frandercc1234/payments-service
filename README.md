@@ -1,6 +1,7 @@
 # payments-service
 
 [![CI](https://github.com/Frandercc1234/payments-service/actions/workflows/ci.yml/badge.svg)](https://github.com/Frandercc1234/payments-service/actions/workflows/ci.yml)
+[![Kubernetes](https://github.com/Frandercc1234/payments-service/actions/workflows/k8s.yml/badge.svg)](https://github.com/Frandercc1234/payments-service/actions/workflows/k8s.yml)
 
 > **English summary.** A portfolio-grade payments backend built with Java 21, Spring Boot 3.5, PostgreSQL, Flyway and
 > RabbitMQ. It models accounts with balances in CRC/USD (integer cents, never floating point), creates payments through an
@@ -11,8 +12,12 @@
 > microservice, **notifications-service**, through the **transactional outbox** pattern: the event is written in the same
 > database transaction as the payment, a separate **relay** process publishes it to **RabbitMQ** (publisher confirms,
 > at-least-once), and the consumer is **idempotent** (a redelivered message never notifies twice; poison messages go to a
-> dead-letter queue). Errors follow RFC 7807. Everything is tested against real PostgreSQL and RabbitMQ with Testcontainers,
-> starts with a single `docker compose up`, and is built, tested and smoke-tested end to end on every push with GitHub Actions.
+> dead-letter queue). Errors follow RFC 7807. Clients authenticate with **OAuth2 client credentials** (JWTs issued by Keycloak,
+> validated locally against its cached JWKS, with per-route roles). Each payment leaves **one distributed trace** across the three
+> processes (OpenTelemetry, Tempo) and a Grafana dashboard shows rate, latency and outbox lag. It was **load tested with k6**
+> (p95 of 6–7 ms up to 100 payments/s; a CI gate at 25 payments/s) and is deployed with a **Helm chart**, verified from scratch in a
+> kind cluster on every push. Everything is tested against real PostgreSQL and RabbitMQ with Testcontainers, starts with a single
+> `docker compose up`, and is built, tested and smoke-tested end to end on every push with GitHub Actions.
 > **It is a portfolio project: the payment provider is simulated, notifications are simulated, and no real money is involved**
 > — see [Límites](#límites).
 
@@ -37,6 +42,9 @@ y verificable de las defensas contra cada uno de esos problemas:
 | Evento publicado dos veces | consumidor idempotente (`processed_messages` + restricción única) | mismo mensaje dos veces y 10 copias simultáneas: una sola notificación |
 | Mensaje que nunca podrá procesarse | reintentos acotados y cola de mensajes muertos (DLQ) | JSON ilegible, sin `messageId`, versión desconocida → DLQ |
 | Dos relays publican el mismo evento | bloqueo de filas (`FOR UPDATE SKIP LOCKED`) | dos relays simultáneos: cada evento sale exactamente una vez |
+| Cualquiera puede llamar a la API | **OAuth2 con JWT** (Keycloak, client credentials) y un rol por operación | 401 sin token, vencido, de otro emisor, otra audiencia u otra firma; 403 sin el rol; prueba de humo con tokens reales |
+| No se sabe dónde se va el tiempo de un pago | **una traza** por pago que cruza API, relay y consumidor; métricas y dashboard | en CI, la traza del pago de la prueba de humo tiene spans de los tres procesos |
+| Una regresión de rendimiento pasa sin que nadie la vea | **umbral de carga con k6 en la CI** | 25 pagos/s durante 60 s: falla con p95 > 50 ms o un solo error |
 
 ## Stack
 
@@ -47,13 +55,14 @@ y verificable de las defensas contra cada uno de esos problemas:
 | **Mensajería** | **RabbitMQ 3.13 (Spring AMQP): exchange `topic`, confirmaciones del publicador, DLQ** |
 | **Seguridad** | **OAuth2 con JWT: Spring Security como servidor de recursos y Keycloak 26 como emisor (client credentials)** |
 | API docs | springdoc-openapi (Swagger UI) en `payments-service` |
-| Pruebas | JUnit 5, Mockito, Testcontainers (PostgreSQL y RabbitMQ reales), Awaitility |
+| Pruebas | JUnit 5, Mockito, Testcontainers (PostgreSQL y RabbitMQ reales), Awaitility; **k6** para la carga |
 | **Observabilidad** | **OpenTelemetry (agente Java), Prometheus, Grafana y Tempo** |
 | Operación | Docker, Docker Compose, **Kubernetes con Helm (verificado en kind)**, GitHub Actions |
 
 ## Arquitectura
 
-Dos servicios, dos bases de datos, un broker. No comparten código ni tablas: solo el **contrato del evento** (ver más abajo).
+Dos servicios, dos bases de datos, un broker y un emisor de tokens. No comparten código ni tablas: solo el **contrato del evento**
+(ver más abajo). Lo mismo corre con Docker Compose (`docker-compose.yml`) o en Kubernetes (`deploy/helm/payments`).
 
 ```mermaid
 flowchart LR
@@ -74,6 +83,15 @@ flowchart LR
     Q --> N["notifications-service<br/>consumidor idempotente"]
     N -.->|"JWKS, para GET /notifications"| KC
     N --> DB2[("PostgreSQL notifications<br/>processed_messages, notifications")]
+
+    subgraph OBS ["Observabilidad"]
+        TEMPO[("Tempo<br/>trazas")]
+        PROM[("Prometheus<br/>métricas")]
+        G["Grafana<br/>dashboard"]
+    end
+    API & RELAY & N -.->|"trazas OTLP"| TEMPO
+    PROM -.->|"lee /actuator/prometheus<br/>y la DLQ"| API & N & MQ
+    G --> PROM & TEMPO
 ```
 
 Flujo de un pago (todo dentro de **una** transacción, incluido el evento del outbox):
@@ -169,7 +187,8 @@ flowchart LR
     G --> TEMPO
 ```
 
-**La traza de un pago en Tempo** (47 spans, 3 servicios, una sola raíz). Arriba la petición `POST /payments` con sus consultas y el commit;
+**La traza de un pago en Tempo** (captura de P1: 47 spans, 3 servicios, una sola raíz; desde P2 son ~25, sin los spans de Spring Data
+ni de Hibernate). Arriba la petición `POST /payments` con sus consultas y el commit;
 debajo, `outbox relay payment.created` del relay como hijo de esa petición; dentro, la publicación a RabbitMQ y, dentro de esta, el consumo en
 `notifications-service`:
 
@@ -179,6 +198,12 @@ debajo, `outbox relay payment.created` del relay como hijo de esa petición; den
 de 4 clientes en paralelo, uno de cada diez pagos sin saldo (los 422 del panel de errores):
 
 ![Dashboard de Grafana: pagos por segundo, latencia p50/p95/p99, errores, outbox y DLQ](docs/img/p1-dashboard.png)
+
+**El mismo dashboard con carga** (P6, generado en GitHub Actions con [`grafana-capturas.yml`](https://github.com/Frandercc1234/payments-service/actions/runs/46175122744)): un barrido de k6 de
+5 a 25 y a 50 pagos/s y vuelta a 0, 0 errores, la p95 de `POST /payments` en milisegundos de un dígito, el outbox que se vacía solo y
+la DLQ en 0:
+
+![Dashboard de Grafana durante un barrido de 5, 25 y 50 pagos/s](docs/img/p6-dashboard-carga.png)
 
 | Panel | Consulta (PromQL, simplificada) |
 |---|---|
@@ -190,7 +215,8 @@ de 4 clientes en paralelo, uno de cada diez pagos sin saldo (los 422 del panel d
 
 `scripts/verify-trace.sh <paymentId>` busca en Tempo, con TraceQL, la traza de ese pago y exige spans de los tres procesos. En CI corre después de la prueba de humo.
 
-**Memoria medida** con `docker stats` en la máquina de desarrollo: Windows 11, Ryzen 5 4500U, 7,4 GB de RAM, Docker Desktop con 3,5 GB.
+**Memoria medida en P1** con `docker stats` en la máquina de desarrollo (Windows 11, Ryzen 5 4500U, 7,4 GB de RAM, Docker Desktop con
+3,5 GB), antes de Keycloak. Las mediciones posteriores son de los runners de GitHub (ver más abajo y `docs/rendimiento.md`).
 
 | Contenedor | Reposo | Pico durante la prueba de humo | Límite |
 |---|---:|---:|---:|
@@ -210,7 +236,8 @@ runners de GitHub: **Compose 459–516 MiB** (459–481 en reposo, 481–499 des
 ([rama](https://github.com/Frandercc1234/payments-service/actions/runs/46169295343), [main](https://github.com/Frandercc1234/payments-service/actions/runs/46169936361)), más ~170 MiB de caché de archivos que el kernel libera. Todo por debajo del corte de
 650 MiB con el que falla la CI. Con Keycloak el stack usa unos 2,4 GB y la suma de límites ronda 3 GB.
 
-Las JVM ocupan casi todo su límite porque el heap se dimensiona al 75 % del contenedor y la JVM no lo devuelve; no es una fuga.
+Las JVM ocupan casi todo su límite porque el heap se dimensiona al 75 % del contenedor (en la API, fijo en 384 MiB desde P4) y la JVM
+no lo devuelve; no es una fuga.
 Grafana empezó con 384 MiB y no alcanzó: al dibujar el dashboard con tráfico tardaba minutos en responder (el kernel lo frenó contra su límite
 millones de veces), así que quedó en 512 MiB. Con 512 MiB y el dashboard abierto durante el tráfico de demostración llegó a 362 MiB y respondió sin demoras.
 
@@ -226,12 +253,14 @@ el procesador de cada corrida, está en [docs/rendimiento.md](docs/rendimiento.m
 | 30 clientes pagando desde la misma cuenta | ~535 pagos/s con p95 ~95 ms (el bloqueo de fila los pone en fila); el saldo cuadra exacto |
 | `Persistable` en las entidades con id asignado | 5 `SELECT` menos por pago (~77.000 lecturas por índice menos en 3 minutos a 100 pagos/s) |
 | OAuth2: validar el JWT en cada pago | menos de 1 ms en la p95 (8 minutos a 100 pagos/s, antes y después); la caché de claves se renueva cada 5 minutos sin que se note |
-| Umbral en la CI | 25 pagos/s durante 60 s: p95 < 50 ms y 0 % de errores |
+| Umbral en la CI | 25 pagos/s durante 60 s después de 90 s de calentamiento: p95 < 50 ms y 0 % de errores (medido: 9–14 ms) |
 
 Lo que cambió por lo medido: RabbitMQ sin *busy-wait* de Erlang (~61 % → ~42 % de un núcleo en reposo), Tempo con bloques de
-1 minuto, 2 horas de retención y límites de ingesta, `Persistable` y dos opciones de arranque de la JVM de la API.
+1 minuto, 2 horas de retención y límites de ingesta, `Persistable`, las opciones de memoria de la JVM de la API (`-Xms144m
+-Xmx384m -XX:MetaspaceSize=160m`) y su límite de 608 MiB.
 
 Para medir: Actions → **Carga (k6, manual)** → Run workflow (escenario `sweep`, `constant`, `spike` o `hot`). No corre en cada push.
+Las variantes de comparación (sin el agente, código de otro commit) están en [`load/variantes/`](load/variantes/README.md).
 
 ## Kubernetes (Helm y kind)
 
@@ -303,6 +332,15 @@ El límite de la API (608 MiB) sale de lo medido: 506 MiB de memoria propia en l
 
 ## Cómo correrlo
 
+| Pieza | Comando | Requiere | Dónde se verifica |
+|---|---|---|---|
+| Todo el sistema con Compose | `docker compose up --build` | Docker; unos 2,5 GB de RAM libres | CI (`ci.yml`), en cada push |
+| Prueba de punta a punta | `./scripts/smoke-test.sh` | el stack levantado, `curl`, `openssl` | CI, contra Compose y contra Kubernetes |
+| Pruebas | `./mvnw verify` en cada servicio | JDK 21 y Docker (Testcontainers) | CI, en cada push |
+| Carga con k6 | `./scripts/load-test.sh <sweep\|constant\|spike\|hot>` | el stack levantado | workflow manual `carga.yml` (umbral corto en `ci.yml`) |
+| Kubernetes | `./scripts/k8s-up.sh` | Docker, kind, Helm, kubectl; ~4,9 GB de límites | `k8s.yml`, en cada push a `main` |
+| Capturas del dashboard con carga | Actions → **Capturas del dashboard (manual)** | — | workflow manual `grafana-capturas.yml` |
+
 Requisitos: **Docker** (con Compose). Para compilar y probar en local: **JDK 21** (cada servicio trae su wrapper `mvnw`, que descarga Maven).
 
 ```bash
@@ -325,8 +363,8 @@ notificaciones y la observabilidad (Prometheus, Grafana y Tempo). Cada servicio 
 | Prometheus | http://localhost:9090 |
 | API de Tempo | http://localhost:3200 |
 
-> Si ya habías levantado una versión anterior, recrear los volúmenes con `docker compose down -v`: el script que crea la base
-> `notifications` solo se ejecuta la primera vez que PostgreSQL inicializa su volumen.
+> Si ya habías levantado una versión anterior a la base `notifications`, hay que recrear los volúmenes con `docker compose down -v`
+> (**borra los datos**): el script que crea esa base solo se ejecuta la primera vez que PostgreSQL inicializa su volumen.
 
 ### Probarlo de punta a punta
 
@@ -337,7 +375,7 @@ notificaciones y la observabilidad (Prometheus, Grafana y Tempo). Cada servicio 
 Pide tokens reales a Keycloak (client credentials) y comprueba el **401** sin token y el **403** del cliente de solo consulta al
 crear. Después crea dos cuentas y un pago, espera la notificación `payment.created`, confirma el pago con un webhook firmado, espera
 la notificación `payment.confirmed`, reenvía el mismo webhook, comprueba que **no** aparece una tercera y lee el pago `CONFIRMED`
-con el cliente de solo consulta. Es la misma prueba que corre el CI.
+con el cliente de solo consulta. Es la misma prueba que corre la CI, contra Compose y contra Kubernetes.
 
 ### Probarlo a mano
 
@@ -609,21 +647,31 @@ Esto es un **proyecto de portafolio**, no un sistema listo para producción. Sin
 - **Tempo, con 512 MiB, deja de responder después de unos 10 minutos seguidos de carga alta**, también a 100 pagos/s (medido en los runners
   de GitHub). Con sobrecarga rechaza spans (límites de ingesta) en lugar de recibirlo todo, pero eso no evita la caída. Los pagos no se ven
   afectados: se pierden trazas. Sospecha sin confirmar: la compactación. En Kubernetes (P4) la sonda de `/ready` lo reinicia.
-- **La API queda justa de memoria con OAuth2.** Spring Security suma unos 23 MiB de memoria propia (475 MiB a 100 pagos/s). En la cuenta
-  caliente de P2, sin seguridad, llegaba a 482–490 MiB de 512: con OAuth2 quedaría al límite. No se midió todavía.
-- **Pausas de GC con carga.** La API usa Serial GC (la JVM lo elige con 512 MiB): un Full GC de code cache al principio y uno de *old gen*
+- **La API necesita más de 512 MiB.** Con OAuth2 y 30 clientes sobre la misma cuenta llegó a 506 MiB de memoria propia; el límite pasó a
+  608 MiB (lo medido más un 20 %) con el heap fijo en 384 MiB. La medición fue en un runner donde esa prueba hizo 298 pagos/s, no los
+  ~535 de otro procesador: con más ritmo podría usar algo más.
+- **Pausas de GC con carga.** La API usa Serial GC (la JVM lo elige con menos de 1.792 MB): un Full GC de code cache al principio y uno de *old gen*
   cada ~30 minutos a 100 pagos/s frenan unos 140–240 ms. G1 los evitaría, pero con el agente de OpenTelemetry a la API le quedan 22–30 MiB
-  libres en el peor caso; queda para reevaluar con más memoria.
+  libres en el peor caso; queda para reevaluar ahora que tiene 608 MiB (no se midió en P4).
 - **Ráfagas de 100 a 500 ms sin explicar** a carga baja, solo en un tipo de runner (AMD EPYC 9V74). Descartados el pool, los hilos, el GC,
   la CPU y el agente (ver `docs/rendimiento.md`).
 - **Las cifras de rendimiento son de runners compartidos** con k6 en la misma máquina que el sistema, y el procesador cambia de corrida a
   corrida: sirven para comparar entre sí, no como capacidad de producción.
+- **La seguridad (P3) y Kubernetes (P4) se verificaron solo en GitHub Actions, no en la máquina de desarrollo.** Esa máquina tiene 7,4 GB
+  de RAM y Docker Desktop recibe 3,5 GB; con todo apagado quedaban 610 MB libres, y el stack con Keycloak usa unos 2,5–2,9 GB. Las
+  pruebas de 401 y 403, la prueba de humo con tokens reales, el clúster kind y `scripts/k8s-up.sh` desde cero corren en cada push en
+  la CI. La captura del dashboard con carga también se generó en Actions (`grafana-capturas.yml`), por la misma razón. Iba a ser un
+  GIF: tres corridas no dieron cuadros durante la carga, porque recrear Tempo (`load-test.sh`) detiene a Grafana por `depends_on`, y
+  quedó una captura fija.
 - **Kubernetes verificado solo en kind, en la CI.** Un nodo, una réplica de cada componente (sin alta disponibilidad ni
   `PodDisruptionBudget`), almacenamiento local del nodo y sin Ingress ni TLS. Prueba que los manifiestos, las sondas y el arranque
   funcionan, no cómo se comporta en un clúster real con varios nodos. Los secretos son un Secret del chart con valores de desarrollo,
   sin un gestor de secretos (Vault, External Secrets).
-- **Configuración de desarrollo:** `docker-compose.yml` expone PostgreSQL y RabbitMQ con contraseñas por defecto, el secreto del webhook y los de los clientes de Keycloak tienen valores de desarrollo (en `keycloak/realm-payments.json`),
-  Grafana deja entrar sin login como Viewer y `/actuator/prometheus` no pide credenciales. No usar así fuera de una máquina local.
+- **Grafana deja entrar sin login como Viewer** (y los Viewer pueden usar Explore para ver trazas). Es cómodo para mirar el dashboard en
+  local y lo usa el workflow de capturas; fuera de una máquina local, Grafana iría con login y sin acceso anónimo.
+- **Configuración de desarrollo:** `docker-compose.yml` y el chart exponen PostgreSQL y RabbitMQ con contraseñas por defecto, el secreto del
+  webhook y los de los clientes de Keycloak tienen valores de desarrollo (en `keycloak/realm-payments.json`) y `/actuator/prometheus` no
+  pide credenciales. No usar así fuera de una máquina local.
 - **Versión de Spring Boot:** el proyecto usa Spring Boot **3.5.16**, la última línea 3.x, tal como se pidió. Spring Initializr ya solo ofrece la línea 4.x, así que migrar es el siguiente paso natural.
 - **No hay listados ni paginación**, ni historial de cuentas, ni endpoint para consultar el ledger (se verifica en las pruebas con SQL).
 
@@ -640,7 +688,8 @@ scripts/smoke-test.sh              prueba de punta a punta con tokens reales (ta
 scripts/verify-trace.sh            comprueba en Tempo que la traza del pago cruza API, relay y consumidor (CI)
 scripts/k8s-up.sh                  clúster kind desde cero, imágenes, helm --wait; si falla, eventos y logs
 scripts/load-test.sh, load/        pruebas de carga con k6 (ver docs/rendimiento.md)
-.github/workflows/                 ci.yml (pruebas, Compose, umbral de carga), k8s.yml (kind + Helm), carga.yml (manual)
+.github/workflows/                 ci.yml (pruebas, Compose, umbral de carga), k8s.yml (kind + Helm), carga.yml y grafana-capturas.yml (manuales)
+docs/rendimiento.md                resultados de carga, hallazgos y límites medidos
 observability/                     Prometheus, Tempo y Grafana (fuentes de datos y dashboard versionado en JSON)
 docs/guia-de-estudio.md            guía para entender y explicar cada pieza (con comparación con NestJS)
 payments-service/                  proyecto Maven independiente (Dockerfile y mvnw propios)

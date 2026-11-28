@@ -717,7 +717,7 @@ proceso: la JVM tarda más en arrancar y pide más memoria fuera del heap, por e
   núcleos y 16 GB. Cada corrida empieza de cero: lo que no está en el repositorio no existe. Por eso una corrida en verde prueba que el
   sistema se levanta desde el código, no desde la máquina de alguien.
 - **Disparadores.** `push` corre en cada push; `workflow_dispatch` agrega el botón "Run workflow" para correrlo a mano con parámetros.
-- **Artefactos**: archivos que el workflow guarda al final (resultados de k6, el GIF) para bajarlos después.
+- **Artefactos**: archivos que el workflow guarda al final (resultados de k6, capturas) para bajarlos después.
 
 **Qué corre y cuándo.**
 
@@ -726,7 +726,7 @@ proceso: la JVM tarda más en arrancar y pide más memoria fuera del heap, por e
 | `ci.yml` | cada push | `mvnw verify` de los dos servicios (124 pruebas, con PostgreSQL y RabbitMQ reales); el stack de Compose; la prueba de humo con tokens reales; la traza en Tempo; Tempo arriba; las métricas en Prometheus; el umbral de carga; la memoria de Keycloak |
 | `k8s.yml` | cada push a `main` | clúster kind desde cero, el chart, las mismas pruebas de punta a punta, cero reinicios y la memoria de cada contenedor |
 | `carga.yml` | a mano | los escenarios de k6 (barrido, constante, pico, cuenta caliente), con variantes para comparar |
-| `grafana-gif.yml` | a mano | el GIF del dashboard con tráfico, para el README |
+| `grafana-capturas.yml` | a mano | capturas del dashboard con tráfico, para el README |
 
 **Por qué en Actions y no en la máquina de desarrollo.** La máquina tiene 7,4 GB de RAM y Docker Desktop recibe 3,5 GB. Con Keycloak,
 el stack usa unos 2,5–2,9 GB, y con todo apagado quedaban 610 MB libres: Windows paginaba la VM de Docker y las mediciones de carga no
@@ -741,9 +741,11 @@ se levanta nada sin necesidad.
 2. *¿Por qué las pruebas de carga largas no corren en cada push?*
    Porque duran de 10 a 60 minutos y su resultado depende del procesador que toque. En cada push corre un umbral corto que solo detecta
    regresiones grandes; las mediciones van a mano, comparando corridas del mismo job.
-3. *¿Cómo hiciste el GIF del dashboard sin tu máquina?*
-   Un workflow manual levanta el stack, corre carga y saca una captura de Grafana cada 5 s con el Chrome sin interfaz que trae el runner,
-   con el rango de tiempo fijo para que el gráfico avance. `ffmpeg` arma el GIF y queda como artefacto.
+3. *¿Cómo sacaste la captura del dashboard con carga sin tu máquina?*
+   Un workflow manual levanta el stack, corre un barrido de k6 y saca capturas de Grafana con el Chrome sin interfaz que trae el runner,
+   con un rango de tiempo fijo. Iba a ser un GIF: en tres corridas no hubo cuadros durante la carga. El log de Chrome decía "conexión
+   rechazada": el script de carga recrea Tempo y Compose detiene a Grafana porque depende de él. Me quedé con una captura fija, y el
+   workflow ahora levanta Grafana antes de cada captura si no responde.
 4. *¿Qué no prueba la CI?*
    Un clúster de varios nodos, alta disponibilidad, tráfico real ni una red entre máquinas: k6 comparte la máquina con lo que mide, y kind
    es un solo nodo. Está escrito en "Límites".

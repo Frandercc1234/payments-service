@@ -67,6 +67,16 @@ jobs:
             echo "ok: $q"
           done
 
+      # Umbral de rendimiento (docs/rendimiento.md): 25 pagos/s durante 60 s, después de 30 s de calentamiento.
+      # Falla si la p95 pasa de 50 ms o si hay un solo error. Es un detector de regresiones grandes, no una medición.
+      - name: Umbral de carga con k6 (25 pagos/s, p95 < 50 ms, 0 % de errores)
+        env:
+          RATE: "25"
+          SECONDS_MEASURED: "60"
+          WARMUP_SECONDS: "30"
+          THRESHOLD_P95_MS: "50"
+        run: ./scripts/load-test.sh constant ci
+
       - name: Logs si algo falló
         if: failure()
         run: docker compose logs

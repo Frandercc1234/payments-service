@@ -121,7 +121,8 @@ SAMPLER=$!
 # --- CPU, memoria y presión de CPU por contenedor CADA SEGUNDO, leídas del cgroup desde el host (solo Linux) ---
 # docker stats cada 3 s es demasiado grueso para cruzar con ráfagas de latencia. Leer los archivos del cgroup desde el
 # host no lanza procesos dentro de los contenedores, así que casi no agrega carga.
-# Formato: epoch.nanos|contenedor|cpu_usage_usec|memory_current_bytes|cpu_pressure_some_total_usec
+# Formato: epoch.nanos|contenedor|cpu_usage_usec|memory_current_bytes|cpu_pressure_some_total_usec|anon_bytes|file_bytes
+# memory.current incluye la caché de archivos (file), que el kernel libera sin matar el proceso; la memoria propia es anon.
 CGROUP_SERIES="$OUT/$RUN_ID-cgroup.txt"; : > "$CGROUP_SERIES"
 CG_SAMPLER=""
 if [ "$HOST_KIND" = linux ] && [ -d /sys/fs/cgroup ]; then
@@ -141,7 +142,8 @@ if [ "$HOST_KIND" = linux ] && [ -d /sys/fs/cgroup ]; then
         u=$(awk '/^usage_usec/ { print $2 }' "$p/cpu.stat")
         m=$(cat "$p/memory.current" 2>/dev/null || echo -)
         s=$(sed -n 's/^some.*total=//p' "$p/cpu.pressure" 2>/dev/null || echo -)
-        echo "$now|$c|$u|$m|$s"
+        a=$(awk '$1=="anon"{a=$2} $1=="file"{f=$2} END{print a "|" f}' "$p/memory.stat" 2>/dev/null || echo "-|-")
+        echo "$now|$c|$u|$m|$s|$a"
       done >> "$CGROUP_SERIES"
       sleep 1
     done ) &
@@ -189,6 +191,8 @@ prom_range hikari-pending 'hikaricp_connections_pending{job="payments-api"}'
 prom_range hikari-active 'hikaricp_connections_active{job="payments-api"}'
 prom_range tomcat-busy 'tomcat_threads_busy_threads{job="payments-api"}'
 prom_range spans-agent '{job="otel-agent", __name__=~"(?i).*(processedspans|span_processor|exporter|queuesize|spans).*"}'
+prom_range tempo-go-mem '{job="tempo", __name__=~"go_memstats_heap_inuse_bytes|process_resident_memory_bytes"}'
+prom_range outbox '{job="payments-api", __name__=~"outbox_events_pending|outbox_oldest_pending_age_seconds"}'
 prom_range spans-tempo '{job="tempo", __name__=~"tempo_(distributor_spans_received_total|discarded_spans_total|ingester_live_traces)"}'
 CGROUP_AFTER="$(cgroup_snapshot)"
 HOST_AFTER="$(host_memory)"
@@ -282,6 +286,16 @@ WINDOW=$((END - MEASURED_FROM))
     END { printf "- %d consultas, %d sin respuesta o con error, %d lentas (> 1 s)", n, bad, slow
           if (bad) printf "; la primera falla fue en el segundo %d de la corrida", first
           print "" }' "$TEMPO_READY"
+  echo
+  echo "## Memoria propia (anon) y caché de archivos (file) por contenedor (cgroup cada segundo, MiB)"
+  echo
+  echo "memory.current = anon + file + otros. La caché se libera sola al llegar al límite; lo que puede llevar a un OOM es anon."
+  echo
+  echo "| Contenedor | anon máx | file máx | memory.current máx |"
+  echo "|---|---:|---:|---:|"
+  awk -F'|' -v start="$START" '$1 >= start && $6 != "" && $6 != "-" {
+      c=$2; if ($6 > an[c]) an[c]=$6; if ($7 > fi[c]) fi[c]=$7; if ($4 > cu[c]) cu[c]=$4 }
+    END { for (c in an) printf "| %s | %.0f | %.0f | %.0f |\n", c, an[c]/1048576, fi[c]/1048576, cu[c]/1048576 }' "$CGROUP_SERIES" | sort
   echo
   echo "## OOM y reinicios"
   echo

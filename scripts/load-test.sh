@@ -25,6 +25,9 @@ HOST_ROOT="$(cd "$ROOT" && (pwd -W 2>/dev/null || pwd))"   # ruta que entiende D
 RUN_ID="$(date +%Y%m%d-%H%M%S)-${SCENARIO}${LABEL:+-$LABEL}"
 OUT="$ROOT/load/results"
 mkdir -p "$OUT"
+# Salida de cada comando de Compose (recrear Tempo, reiniciar JVM, Grafana): antes se descartaba y no se veía, por ejemplo,
+# que recrear Tempo detenía a Grafana por depends_on.
+COMPOSE_LOG="$OUT/$RUN_ID-compose.log"
 INFRA="$OUT/$RUN_ID-infra.md"
 PROM=http://localhost:9090
 K6_IMAGE=grafana/k6:1.8.3
@@ -94,12 +97,12 @@ done
 echo "2) JVM nuevas (API, relay y notificaciones) y Tempo vacío"
 # Tempo guarda las trazas de la corrida anterior (bloques y WAL en /tmp del contenedor): recrearlo hace que cada corrida
 # empiece igual. En la ronda de 5 barridos del 2026-11-27 Tempo se colgó en la corrida 2, después de que la 1 lo llenó.
-compose up -d --force-recreate --no-deps tempo >/dev/null 2>&1
+compose up -d --force-recreate --no-deps tempo >>"$COMPOSE_LOG" 2>&1
 # Recrear Tempo detiene también a Grafana (depends_on: tempo) y --no-deps no la vuelve a levantar. Con KEEP_GRAFANA=1 se
 # intenta levantarla aquí, pero en la CI no alcanzó (siguió detenida hasta el final): el workflow de capturas la comprueba
 # y la levanta él mismo antes de cada captura.
-if [ "${KEEP_GRAFANA:-0}" = 1 ]; then compose start grafana >/dev/null 2>&1 || true; fi
-compose restart api outbox-relay notifications >/dev/null 2>&1
+if [ "${KEEP_GRAFANA:-0}" = 1 ]; then compose start grafana >>"$COMPOSE_LOG" 2>&1 || true; fi
+compose restart api outbox-relay notifications >>"$COMPOSE_LOG" 2>&1
 for _ in $(seq 1 90); do
   curl -fsS http://localhost:8082/actuator/health >/dev/null 2>&1 \
     && curl -fsS http://localhost:8081/actuator/health >/dev/null 2>&1 \
@@ -110,8 +113,8 @@ curl -fsS http://localhost:8082/actuator/health >/dev/null || { echo "La API no 
 
 echo "3) Grafana apagada durante la medición (solo dibuja: las trazas van a Tempo y las métricas a Prometheus)"
 # KEEP_GRAFANA=1 la deja encendida (el workflow de capturas fotografía el dashboard mientras corre la carga).
-if [ "${KEEP_GRAFANA:-0}" != 1 ]; then compose stop grafana >/dev/null 2>&1 || true; fi
-trap 'compose start grafana >/dev/null 2>&1 || true' EXIT
+if [ "${KEEP_GRAFANA:-0}" != 1 ]; then compose stop grafana >>"$COMPOSE_LOG" 2>&1 || true; fi
+trap 'compose start grafana >>"$COMPOSE_LOG" 2>&1 || true' EXIT
 # Lecturas por índice y filas insertadas por tabla (pg_stat_user_tables, acumulados; se reporta la diferencia).
 # Un SELECT por id antes de cada INSERT (merge en lugar de persist) se ve como una lectura por índice por fila insertada.
 pg_tables() {   # imprime: base.esquema.tabla|idx_scan|n_tup_ins
@@ -171,7 +174,7 @@ TEMPO_READY="$OUT/$RUN_ID-tempo-ready.txt"; : > "$TEMPO_READY"
     sleep 1
   done ) &
 READY_SAMPLER=$!
-trap 'kill $SAMPLER $CG_SAMPLER $READY_SAMPLER 2>/dev/null || true; compose start grafana >/dev/null 2>&1 || true' EXIT
+trap 'kill $SAMPLER $CG_SAMPLER $READY_SAMPLER 2>/dev/null || true; compose start grafana >>"$COMPOSE_LOG" 2>&1 || true' EXIT
 
 # k6 corre con un usuario sin privilegios: en Linux necesita permiso de escritura en la carpeta montada para dejar
 # sus resúmenes (*-sweep.md/json) y el CSV con la latencia de cada petición.
@@ -217,7 +220,7 @@ sleep 2   # PostgreSQL publica las estadísticas de cada sesión con hasta ~1 s 
 PG_AFTER="$(pg_tables)"
 CGROUP_AFTER="$(cgroup_snapshot)"
 HOST_AFTER="$(host_memory)"
-compose start grafana >/dev/null 2>&1 || true
+compose start grafana >>"$COMPOSE_LOG" 2>&1 || true
 trap - EXIT
 # Eventos OOM de TODA la corrida (incluido el calentamiento), consultados al final con una ventana cerrada: un
 # "docker events" abierto en segundo plano no muere con kill en Git Bash y dejaba la terminal colgada.

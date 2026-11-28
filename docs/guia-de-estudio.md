@@ -742,10 +742,9 @@ se levanta nada sin necesidad.
    Porque duran de 10 a 60 minutos y su resultado depende del procesador que toque. En cada push corre un umbral corto que solo detecta
    regresiones grandes; las mediciones van a mano, comparando corridas del mismo job.
 3. *¿Cómo sacaste la captura del dashboard con carga sin tu máquina?*
-   Un workflow manual levanta el stack, corre un barrido de k6 y saca capturas de Grafana con el Chrome sin interfaz que trae el runner,
-   con un rango de tiempo fijo. Iba a ser un GIF: en tres corridas no hubo cuadros durante la carga. El log de Chrome decía "conexión
-   rechazada": el script de carga recrea Tempo y Compose detiene a Grafana porque depende de él. Me quedé con una captura fija, y el
-   workflow ahora levanta Grafana antes de cada captura si no responde.
+   Un workflow manual (`grafana-capturas.yml`) levanta el stack, corre un barrido de k6 y saca tres capturas de Grafana (antes,
+   durante y después de la carga) con el Chrome sin interfaz que trae el runner, todas con el mismo rango de tiempo fijo. Antes de
+   cada captura comprueba que Grafana responda: el script de carga recrea Tempo, y Compose detiene a Grafana porque depende de él.
 4. *¿Qué no prueba la CI?*
    Un clúster de varios nodos, alta disponibilidad, tráfico real ni una red entre máquinas: k6 comparte la máquina con lo que mide, y kind
    es un solo nodo. Está escrito en "Límites".

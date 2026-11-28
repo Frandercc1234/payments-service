@@ -1,0 +1,87 @@
+name: Capturas del dashboard (manual)
+
+# P6: tres capturas del dashboard de Grafana con tráfico (antes, durante y después de la carga), para el README. Se generan
+# aquí y no en la máquina de desarrollo: el stack completo con Keycloak usa unos 2,5-2,9 GB y esa máquina tenía 610 MB libres.
+#
+# Empezó como un GIF (una captura cada 5-10 s). Se descartó después de tres corridas: las capturas durante la carga fallaban
+# porque Grafana estaba detenida. scripts/load-test.sh recrea Tempo y, por depends_on, Compose detiene también a Grafana. Con
+# tres capturas, antes de cada una se comprueba que Grafana responda y, si no, se la levanta.
+#
+# Las tres usan el mismo rango de tiempo FIJO (el de la corrida entera), así los ejes coinciden entre una y otra.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  capturas:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Levantar el stack
+        run: docker compose up -d --build --wait --wait-timeout 420
+
+      - name: Descargar k6
+        run: docker pull -q grafana/k6:1.8.3
+
+      - name: Carga (5 -> 25 -> 50 pagos/s) y tres capturas
+        env:
+          RATES: "25,50"
+          STEP_SECONDS: "120"
+          KEEP_GRAFANA: "1"
+        run: |
+          mkdir -p capturas/logs
+          grafana_arriba() {   # levanta Grafana si no responde y espera a que conteste (hasta 2 min)
+            for _ in $(seq 1 40); do
+              curl -fsS http://localhost:3000/api/health >/dev/null 2>&1 && return 0
+              docker compose start grafana >/dev/null 2>&1 || true
+              sleep 3
+            done
+            echo "Grafana no respondió" >&2; return 1
+          }
+          captura() {   # $1 = nombre
+            grafana_arriba
+            google-chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars \
+              --user-data-dir="$(mktemp -d)" --window-size=1440,1000 --virtual-time-budget=15000 \
+              --screenshot="$PWD/capturas/$1.png" "$URL" > "capturas/logs/$1.log" 2>&1
+            ls -l "capturas/$1.png"
+          }
+
+          ./scripts/load-test.sh sweep capturas > capturas/logs/carga.txt 2>&1 &
+          CARGA=$!
+          # El rango empieza cuando arranca k6 (después de que el script reinicia datos y JVM) y abarca toda la carga.
+          until docker ps --format '{{.Names}}' | grep -qx carga-k6; do sleep 2; done
+          K6=$(date +%s)
+          FROM=$(( (K6 - 30) * 1000 )); TO=$(( (K6 + 90 + 240 + 90) * 1000 ))
+          URL="http://localhost:3000/d/payments-overview/?orgId=1&from=${FROM}&to=${TO}&kiosk"
+          echo "$URL" > capturas/url.txt
+
+          sleep 80;  captura 1-antes      # calentamiento a 5 pagos/s
+          sleep 230; captura 2-durante    # escalón de 50 pagos/s
+          wait "$CARGA" || echo "load-test.sh terminó con error"
+          sleep 45;  captura 3-despues    # la carga ya terminó
+          tail -20 capturas/logs/carga.txt
+
+      - name: Estado de Grafana
+        if: always()
+        run: |
+          docker inspect payments-service-grafana-1 \
+            --format 'estado={{.State.Status}} salida={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} terminó={{.State.FinishedAt}}' \
+            | tee capturas/logs/grafana-estado.txt
+
+      - name: Subir las capturas
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: grafana-capturas-${{ github.run_id }}
+          path: |
+            capturas/
+            load/results/
+          retention-days: 14
+
+      - name: Apagar
+        if: always()
+        run: docker compose down -v

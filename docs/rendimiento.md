@@ -12,6 +12,7 @@ Resultados de la fase P2: dónde y cómo se midió, qué se encontró, qué se c
 | Cuenta caliente (30 clientes, una sola cuenta) | ~535 pagos/s, p95 ~95 ms, saldo exacto en las tres corridas |
 | `Persistable` | 5 `SELECT` menos por pago; a 100 pagos/s, p95 de 6,3 a 5,0 ms (una corrida de cada lado) |
 | Tempo con 512 MiB | deja de responder tras ~10 min de carga alta; los pagos no se ven afectados (límite conocido) |
+| OAuth2 (P3), 8 min a 100 pagos/s | validar el JWT cuesta menos de 1 ms en la p95; la renovación de las claves cada 5 min no se ve |
 
 ## Dónde se mide: un runner de GitHub, no la máquina de desarrollo
 
@@ -311,3 +312,46 @@ pero necesita memoria fuera del heap (tablas de referencias entre regiones, bitm
 apenas 22–30 MiB: el riesgo de OOM es real. Queda para reevaluar en P4 si la API tiene más memoria.
 
 **Límite conocido:** el Full GC de code cache y los de *old gen* siguen ahí, de 140 a 240 ms cada uno.
+
+## OAuth2 (P3): cuánto cuesta validar un JWT en cada pago
+
+8 minutos a 100 pagos/s con el código de antes de P3 (commit 355b9b2, sin seguridad) y con el de después, en el mismo job (AMD EPYC
+9V74, el runner con ráfagas). Los dos con Keycloak en el stack y k6 pidiendo tokens: el código viejo simplemente ignora el header.
+Una corrida de cada lado.
+
+| | Antes de P3 | Con OAuth2 |
+|---|---:|---:|
+| p50 / p95 / p99, los 8 minutos (ms) | 3,3 / 8,6 / 30,5 | 3,3 / 10,7 / 59,4 |
+| p50 / p95 / p99 sin los primeros 15 s (ms) | 3,3 / 7,5 / 13,9 | 3,2 / 8,1 / 18,5 |
+| Errores | 0 de 48.001 | 0 de 48.001 |
+| Memoria propia de la API (máx.) | 452 MiB | 475 MiB |
+| Pedidos de token a Keycloak (k6) | 210 | 210 |
+| Pedidos de claves (JWKS) de la API | — | 2: al primer pago (05:22:00) y 5 minutos después (05:27:00) |
+
+- **La renovación de la caché de claves no se ve:** en los segundos alrededor de 05:27:00, el pago más lento de cada segundo tardó 7, 13,
+  14, 8 y 8 ms. La caché de Spring vence a los 5 minutos y la vuelve a llenar un solo pedido a Keycloak por la red interna, que tarda
+  milisegundos.
+- **La diferencia está casi toda en los primeros segundos de la carga medida.** En las dos corridas hay una ráfaga de 100 a 700 ms justo
+  al pasar del calentamiento (5 pagos/s durante 30 s) a 100 pagos/s; con OAuth2 dura unos 10 s (de 05:22:30 a 05:22:41), y la p95 medida
+  dentro de la API sube igual (hasta 424 ms), así que el tiempo se va dentro de la API: el código de Spring Security todavía no está
+  compilado por el JIT con esa carga. En las dos corridas termina con el Full GC de code cache (253 y 237 ms). Sin esos 15 s, la p95
+  pasa de 7,5 a 8,1 ms: **validar el token cuesta menos de 1 ms en la p95**, con una sola corrida de cada lado en un runner ruidoso.
+- **El umbral de la CI no cambia** (25 pagos/s, p95 < 50 ms): con OAuth2 dio 10,7 ms en la CI.
+- Las opciones de memoria de P2 se ven en el log de GC: ya no hay Full GC de *Allocation Failure* ni de *Metadata* al arrancar, solo
+  los de code cache.
+- **La API usa 23 MiB más de memoria propia con Spring Security** (452 → 475 MiB a 100 pagos/s). En la cuenta caliente de P2 llegaba a
+  482–490 MiB de 512 sin seguridad: con OAuth2 quedaría al límite. No se midió en esta fase; es lo primero a medir en P4.
+
+### Keycloak
+
+Medido en la CI con el cgroup del contenedor (`scripts/container-memory.sh`), y en la corrida de carga:
+
+| Momento | Memoria propia (`anon`) | Caché de archivos | Total | Límite |
+|---|---:|---:|---:|---:|
+| En reposo, recién importado el realm (CI) | 481 MiB | 170 MiB | 662 MiB | 768 MiB |
+| Después de la prueba de humo y del umbral de carga (CI) | 499 MiB | 170 MiB | 681 MiB | 768 MiB |
+| Máximo en 8 minutos a 100 pagos/s, 210 tokens emitidos | 516 MiB | 171 MiB | 697 MiB | 768 MiB |
+
+Con `JAVA_OPTS_KC_HEAP="-Xms64m -Xmx320m"`: por defecto Keycloak toma el 70 % del límite del contenedor para el heap. La CI falla si la
+memoria propia de Keycloak pasa de 650 MiB. Durante la carga Keycloak casi no trabaja: solo emite un token por cliente virtual cada
+4 minutos y entrega las claves dos veces.

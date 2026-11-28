@@ -45,6 +45,7 @@ y verificable de las defensas contra cada uno de esos problemas:
 | Lenguaje y framework | Java 21, Spring Boot 3.5 (Web, Data JPA, Validation, Actuator) |
 | Base de datos | PostgreSQL 16 (una base por servicio) + Flyway para las migraciones |
 | **Mensajería** | **RabbitMQ 3.13 (Spring AMQP): exchange `topic`, confirmaciones del publicador, DLQ** |
+| **Seguridad** | **OAuth2 con JWT: Spring Security como servidor de recursos y Keycloak 26 como emisor (client credentials)** |
 | API docs | springdoc-openapi (Swagger UI) en `payments-service` |
 | Pruebas | JUnit 5, Mockito, Testcontainers (PostgreSQL y RabbitMQ reales), Awaitility |
 | **Observabilidad** | **OpenTelemetry (agente Java), Prometheus, Grafana y Tempo** |
@@ -56,7 +57,10 @@ Dos servicios, dos bases de datos, un broker. No comparten código ni tablas: so
 
 ```mermaid
 flowchart LR
-    C["Cliente"] -->|"POST /payments<br/>Idempotency-Key"| API
+    C["Backend del comercio"] -->|"1. client credentials"| KC["Keycloak<br/>realm payments"]
+    KC -->|"2. JWT (roles, audiencia)"| C
+    C -->|"3. POST /payments<br/>Bearer JWT + Idempotency-Key"| API
+    API -.->|"claves públicas (JWKS), en caché"| KC
     P["Proveedor simulado"] -->|"POST /webhooks/provider<br/>X-Signature HMAC"| API
 
     subgraph PAY ["payments-service"]
@@ -68,6 +72,7 @@ flowchart LR
     MQ -->|"payment.*"| Q["cola notifications.payment-events"]
     Q -->|"reintentos agotados"| DLQ["cola DLQ"]
     Q --> N["notifications-service<br/>consumidor idempotente"]
+    N -.->|"JWKS, para GET /notifications"| KC
     N --> DB2[("PostgreSQL notifications<br/>processed_messages, notifications")]
 ```
 
@@ -199,6 +204,10 @@ de 4 clientes en paralelo, uno de cada diez pagos sin saldo (los 422 del panel d
 | postgres | 96 MiB | 97 MiB | — |
 | **Total** | **1.871 MiB** | **1.984 MiB** | |
 
+**Keycloak (P3)** suma un contenedor de 768 MiB de límite con el heap acotado (`-Xms64m -Xmx320m`). Medido en el runner de la CI
+con el cgroup del contenedor: **481 MiB de memoria propia en reposo y 499 MiB después de la prueba de humo y del umbral de carga**
+(más ~170 MiB de caché de archivos, que el kernel libera). Con Keycloak el stack usa unos 2,4 GB y la suma de límites ronda 2,9 GB.
+
 Las JVM ocupan casi todo su límite porque el heap se dimensiona al 75 % del contenedor y la JVM no lo devuelve; no es una fuga.
 Grafana empezó con 384 MiB y no alcanzó: al dibujar el dashboard con tráfico tardaba minutos en responder (el kernel lo frenó contra su límite
 millones de veces), así que quedó en 512 MiB. Con 512 MiB y el dashboard abierto durante el tráfico de demostración llegó a 362 MiB y respondió sin demoras.
@@ -214,6 +223,7 @@ el procesador de cada corrida, está en [docs/rendimiento.md](docs/rendimiento.m
 | Pico 50 → 250 pagos/s durante 10 s | 0 errores; lo primero que se llena es el pool de conexiones; el outbox se vacía ~6 s después |
 | 30 clientes pagando desde la misma cuenta | ~535 pagos/s con p95 ~95 ms (el bloqueo de fila los pone en fila); el saldo cuadra exacto |
 | `Persistable` en las entidades con id asignado | 5 `SELECT` menos por pago (~77.000 lecturas por índice menos en 3 minutos a 100 pagos/s) |
+| OAuth2: validar el JWT en cada pago | menos de 1 ms en la p95 (8 minutos a 100 pagos/s, antes y después); la caché de claves se renueva cada 5 minutos sin que se note |
 | Umbral en la CI | 25 pagos/s durante 60 s: p95 < 50 ms y 0 % de errores |
 
 Lo que cambió por lo medido: RabbitMQ sin *busy-wait* de Erlang (~61 % → ~42 % de un núcleo en reposo), Tempo con bloques de
@@ -229,8 +239,8 @@ Requisitos: **Docker** (con Compose). Para compilar y probar en local: **JDK 21*
 docker compose up --build
 ```
 
-Levanta todo el sistema: PostgreSQL (con una base por servicio), RabbitMQ, la API, el relay del outbox, el servicio de notificaciones
-y la observabilidad (Prometheus, Grafana y Tempo). Cada servicio espera a que sus dependencias estén sanas, y Flyway crea los esquemas.
+Levanta todo el sistema: PostgreSQL (con una base por servicio), RabbitMQ, Keycloak, la API, el relay del outbox, el servicio de
+notificaciones y la observabilidad (Prometheus, Grafana y Tempo). Cada servicio espera a que sus dependencias estén sanas, y Flyway crea los esquemas.
 
 | Qué | Dónde |
 |---|---|
@@ -240,6 +250,7 @@ y la observabilidad (Prometheus, Grafana y Tempo). Cada servicio espera a que su
 | Notificaciones de un pago | `http://localhost:8081/notifications?paymentId=<id>` |
 | Salud de notificaciones | http://localhost:8081/actuator/health |
 | Consola de RabbitMQ | http://localhost:15672 (usuario `payments`, contraseña `payments`) |
+| **Keycloak** (realm `payments`) | http://localhost:8180 (consola de administración: `admin`/`admin`) |
 | **Grafana** (dashboard "Payments: visión general" y trazas en Explore → Tempo) | http://localhost:3000 (entra sin login como Viewer; admin: `admin`/`admin`) |
 | Prometheus | http://localhost:9090 |
 | API de Tempo | http://localhost:3200 |
@@ -253,23 +264,31 @@ y la observabilidad (Prometheus, Grafana y Tempo). Cada servicio espera a que su
 ./scripts/smoke-test.sh
 ```
 
-Crea dos cuentas y un pago, espera la notificación `payment.created`, confirma el pago con un webhook firmado, espera la
-notificación `payment.confirmed`, reenvía el mismo webhook y comprueba que **no** aparece una tercera. Es la misma prueba que corre el CI.
+Pide tokens reales a Keycloak (client credentials) y comprueba el **401** sin token y el **403** del cliente de solo consulta al
+crear. Después crea dos cuentas y un pago, espera la notificación `payment.created`, confirma el pago con un webhook firmado, espera
+la notificación `payment.confirmed`, reenvía el mismo webhook, comprueba que **no** aparece una tercera y lee el pago `CONFIRMED`
+con el cliente de solo consulta. Es la misma prueba que corre el CI.
 
 ### Probarlo a mano
 
 ```bash
+# 0) Token del backend del comercio (client credentials; vence a los 5 minutos)
+TOKEN=$(curl -s -X POST localhost:8180/realms/payments/protocol/openid-connect/token \
+  -d grant_type=client_credentials -d client_id=merchant-backend -d client_secret=dev-merchant-backend-secret \
+  | sed -E 's/.*"access_token":"([^"]+)".*/\1/')
+AUTH="Authorization: Bearer $TOKEN"
+
 # 1) Dos cuentas (montos en CENTAVOS: 100000 = 1.000,00 CRC)
-A=$(curl -s -X POST localhost:8082/accounts -H 'Content-Type: application/json' \
+A=$(curl -s -X POST localhost:8082/accounts -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"ownerName":"Ana","currency":"CRC","initialBalance":100000}' | sed -E 's/.*"id":"([^"]+)".*/\1/')
-B=$(curl -s -X POST localhost:8082/accounts -H 'Content-Type: application/json' \
+B=$(curl -s -X POST localhost:8082/accounts -H "$AUTH" -H 'Content-Type: application/json' \
   -d '{"ownerName":"Beto","currency":"CRC","initialBalance":0}' | sed -E 's/.*"id":"([^"]+)".*/\1/')
 
 # 2) Un pago idempotente: repetir este comando devuelve el MISMO pago y no vuelve a cobrar
-curl -si -X POST localhost:8082/payments -H 'Content-Type: application/json' -H 'Idempotency-Key: demo-1' \
+curl -si -X POST localhost:8082/payments -H "$AUTH" -H 'Content-Type: application/json' -H 'Idempotency-Key: demo-1' \
   -d "{\"sourceAccountId\":\"$A\",\"destinationAccountId\":\"$B\",\"amount\":25000,\"currency\":\"CRC\"}"
 
-# 3) Confirmación del proveedor (simulado): firmar el cuerpo EXACTO con el secreto compartido
+# 3) Confirmación del proveedor (simulado, sin JWT: se autentica con la firma): firmar el cuerpo EXACTO con el secreto compartido
 PAYMENT_ID=<id devuelto en el paso 2>
 BODY="{\"eventId\":\"evt-1\",\"type\":\"payment.confirmed\",\"paymentId\":\"$PAYMENT_ID\"}"
 SIG=$(printf '%s' "$BODY" | openssl dgst -sha256 -hmac "dev-only-secret-change-me" -hex | sed 's/^.* //')
@@ -277,7 +296,7 @@ curl -s -X POST localhost:8082/webhooks/provider -H 'Content-Type: application/j
   -H "X-Signature: sha256=$SIG" -d "$BODY"
 
 # 4) Las notificaciones llegan solas (outbox -> relay -> RabbitMQ -> notifications-service)
-curl -s "localhost:8081/notifications?paymentId=$PAYMENT_ID"
+curl -s -H "$AUTH" "localhost:8081/notifications?paymentId=$PAYMENT_ID"
 ```
 
 Los secretos de desarrollo vienen de `.env.example` (copiarlo a `.env` para cambiarlos; `.env` está ignorado por git).
@@ -285,11 +304,11 @@ Los secretos de desarrollo vienen de `.env.example` (copiarlo a `.env` para camb
 ### Pruebas
 
 ```bash
-cd payments-service && ./mvnw verify        # 94 pruebas (PostgreSQL y RabbitMQ reales con Testcontainers; requiere Docker)
-cd notifications-service && ./mvnw verify   # 9 pruebas (PostgreSQL y RabbitMQ reales)
+cd payments-service && ./mvnw verify        # 107 pruebas (PostgreSQL y RabbitMQ reales con Testcontainers; requiere Docker)
+cd notifications-service && ./mvnw verify   # 15 pruebas (PostgreSQL y RabbitMQ reales)
 ```
 
-**Total: 103 pruebas** (94 de payments-service y 9 de notifications-service).
+**Total: 122 pruebas** (107 de payments-service y 15 de notifications-service).
 
 | Tipo | Qué cubre |
 |---|---|
@@ -301,7 +320,9 @@ cd notifications-service && ./mvnw verify   # 9 pruebas (PostgreSQL y RabbitMQ r
 | Outbox | el evento se escribe con el pago; si el evento no se puede escribir (trigger que falla) el pago hace rollback; rechazos, repeticiones idempotentes y reenvíos de webhook no dejan eventos de más |
 | Relay (RabbitMQ real) | publica y marca como publicado, respeta el orden, sin cola enlazada el evento queda pendiente y sale cuando aparece un consumidor, dos relays simultáneos publican cada evento una sola vez; con Mockito: nack, mensaje devuelto, sin confirmación y broker caído dejan el evento pendiente |
 | Consumidor (RabbitMQ real) | notifica una vez aunque el mensaje llegue dos veces o diez a la vez, mensajes inválidos a la DLQ, un fallo al notificar deshace la reclamación y el mensaje se procesa al reentregarlo |
-| De punta a punta (`smoke-test.sh`, también en CI) | pago → outbox → relay → RabbitMQ → notificación, y el webhook reenviado no duplica |
+| Seguridad (JWT firmados en las pruebas) | 401 sin token, con firma de otra clave, vencido, de otro emisor, para otra audiencia o basura; 403 con el rol que no alcanza (solo consulta al crear, solo crear al leer, sin roles); lo que sí pasa con cada rol; health, Prometheus, OpenAPI y el webhook no piden token. Las claves se sirven como JWKS desde un servidor HTTP del JDK, así que la validación es la misma que con Keycloak |
+| `Persistable` (`StatementInspector`) | un INSERT nuevo no va precedido de un SELECT de la misma fila |
+| De punta a punta (`smoke-test.sh`, también en CI) | tokens reales de Keycloak, 401 y 403; pago → outbox → relay → RabbitMQ → notificación, y el webhook reenviado no duplica |
 | Observabilidad | el `traceparent` se guarda con el evento y el relay publica dentro de un span hijo (SDK de OTel en memoria); `/actuator/prometheus` expone las métricas del dashboard; un pago rechazado no se cuenta; en CI, `verify-trace.sh` exige en Tempo una traza con spans de API, relay y consumidor |
 
 > Las pruebas críticas se validaron con **mutaciones**: al quitar `@Lock(PESSIMISTIC_WRITE)` fallan las 6 pruebas de concurrencia;
@@ -312,19 +333,23 @@ cd notifications-service && ./mvnw verify   # 9 pruebas (PostgreSQL y RabbitMQ r
 
 **payments-service** (`:8082` en Compose; `:8080` dentro del contenedor)
 
-| Método y ruta | Descripción | Respuestas |
-|---|---|---|
-| `POST /accounts` | Abre una cuenta (`CRC` o `USD`, saldo inicial en centavos) | 201, 400 |
-| `GET /accounts/{id}` | Consulta una cuenta | 200, 404 |
-| `POST /payments` | Crea un pago. **Requiere** `Idempotency-Key` | 201, 400, 404, 409, 422 |
-| `GET /payments/{id}` | Consulta un pago | 200, 404 |
-| `POST /webhooks/provider` | Evento del proveedor. **Requiere** `X-Signature: sha256=<hex>` | 200 (`processed` / `duplicate`), 400, 401, 404, 409, 422 |
+| Método y ruta | Rol (JWT) | Descripción | Respuestas |
+|---|---|---|---|
+| `POST /accounts` | `pagos:crear` | Abre una cuenta (`CRC` o `USD`, saldo inicial en centavos) | 201, 400, 401, 403 |
+| `GET /accounts/{id}` | `pagos:consultar` | Consulta una cuenta | 200, 401, 403, 404 |
+| `POST /payments` | `pagos:crear` | Crea un pago. **Requiere** `Idempotency-Key` | 201, 400, 401, 403, 404, 409, 422 |
+| `GET /payments/{id}` | `pagos:consultar` | Consulta un pago | 200, 401, 403, 404 |
+| `POST /webhooks/provider` | sin JWT: firma HMAC | Evento del proveedor. **Requiere** `X-Signature: sha256=<hex>` | 200 (`processed` / `duplicate`), 400, 401, 404, 409, 422 |
 
 **notifications-service** (`:8081` en Compose)
 
-| Método y ruta | Descripción | Respuestas |
-|---|---|---|
-| `GET /notifications?paymentId=` | Notificaciones de un pago, en orden de creación | 200, 400 |
+| Método y ruta | Rol (JWT) | Descripción | Respuestas |
+|---|---|---|---|
+| `GET /notifications?paymentId=` | `pagos:consultar` | Notificaciones de un pago, en orden de creación | 200, 400, 401, 403 |
+
+Todo pedido con JWT necesita un token de Keycloak del realm `payments`, vigente, con la audiencia del servicio (`payments-api` o
+`notifications-api`). Sin token o con uno inválido: **401** con `WWW-Authenticate: Bearer`; con un token válido sin el rol: **403**.
+`/actuator/health`, `/actuator/info`, `/actuator/prometheus` y la documentación de la API no piden token.
 
 Todos los errores salen como `application/problem+json` (RFC 7807) con `type`, `title`, `status` y `detail`
 (más `errors[]` en validaciones). Ejemplo:
@@ -426,13 +451,50 @@ Cada decisión incluye la alternativa que se descartó y por qué.
     *Descartado:* forzar G1. Evitaría los Full GC con carga, pero usa memoria fuera del heap y con el agente a la API le quedan 22–30 MiB libres.
     Las dos opciones solo mejoran el arranque, no la latencia con carga.
 
+21. **OAuth2 con JWT y client credentials: el backend del comercio pide un token a Keycloak y lo manda en cada pedido.**
+    *Descartado:* una API key por comercio (no vence sola, no lleva roles ni audiencia y habría que guardar y rotar las claves en la
+    base) y sesiones o cookies (es una API de servidor a servidor, sin navegador). Los servicios validan el token solos, con las
+    claves públicas en caché: Keycloak no está en el camino de cada pago.
+
+22. **El servicio de notificaciones no llama a la API.** Recibe todo lo que necesita en el evento (el pago completo va en el mensaje).
+    *Descartado:* que el consumidor pida el pago a `GET /payments/{id}` al procesar cada evento. Acoplaría los dos servicios en tiempo
+    de ejecución (una API caída frenaría las notificaciones), sumaría un pedido HTTP por mensaje y obligaría a darle a
+    notificaciones un token propio con permisos de lectura de pagos. Los mensajes de RabbitMQ no llevan JWT: el broker tiene su
+    propio usuario y contraseña.
+
+23. **Emisor fijo (`KC_HOSTNAME=http://localhost:8180`) y claves por la red interna (`keycloak:8080`).**
+    *Descartado:* el descubrimiento con `issuer-uri`, que exige que la API resuelva el mismo nombre que usa el cliente. Con Docker, el
+    host ve `localhost:8180` y los contenedores ven `keycloak:8080`; si el emisor dependiera de quién pide el token, el `iss` no
+    coincidiría y la API lo rechazaría.
+
+24. **Las pruebas firman sus propios JWT y sirven la clave pública como JWKS desde un servidor HTTP del JDK.**
+    *Descartado:* Keycloak con Testcontainers dentro de `mvn verify` (una dependencia más y cerca de un minuto por corrida, sin probar
+    nada que la prueba de humo con el Keycloak real no pruebe) y desactivar la seguridad en las pruebas (no probaría la configuración
+    real). La API valida esos tokens con el mismo camino que en producción: `jwk-set-uri`, emisor, audiencia y roles.
+
 ## Límites
 
 Esto es un **proyecto de portafolio**, no un sistema listo para producción. Sin rodeos:
 
 - **El proveedor de pagos es simulado.** El "proveedor" es un cliente que firma con un secreto compartido. **No hay dinero real**, ni tarjetas, ni cumplimiento PCI-DSS, ni conciliación bancaria.
 - **Las notificaciones son simuladas.** El servicio solo guarda un registro con canal `LOG`; no envía correos, SMS ni notificaciones push.
-- **No hay autenticación ni autorización**, ni entre cliente y API ni entre servicios. Cualquiera puede crear cuentas y pagar desde cualquier cuenta. Las claves de idempotencia no están ligadas a un cliente.
+- **La autorización es por rol, no por dueño de la cuenta.** Cualquier cliente con `pagos:crear` puede pagar desde **cualquier** cuenta, y
+  cualquiera con `pagos:consultar` puede leer cualquier pago o cuenta. Falta el modelo de "esta cuenta es de este comercio". La
+  solución propuesta: una columna `owner_client_id` en `accounts` (con su migración), que se llena con el `azp` del token al abrir la
+  cuenta; `POST /payments` exige que la cuenta de origen sea del cliente que paga, y las lecturas filtran por dueño (404, no 403, para
+  no confirmar que existe una cuenta ajena).
+- **Las claves de idempotencia son globales, no por cliente: eso es una fuga de datos entre comercios.** Si el comercio B manda una
+  `Idempotency-Key` que ya usó el comercio A con el mismo cuerpo, la API le devuelve **la respuesta guardada del pago de A** (su id, las
+  cuentas y el monto); con otro cuerpo, B recibe un 409 que le confirma que esa clave existe. La solución propuesta: ligar la clave al
+  cliente, con la clave primaria de `idempotency_keys` pasando a ser `(client_id, idempotency_key)` (migración que agrega la columna y
+  cambia la restricción), y `client_id` tomado del `azp` del token en `IdempotentPaymentService`. Así cada comercio tiene su propio
+  espacio de claves y la de A nunca responde a B.
+- **Keycloak en modo desarrollo** (`start-dev`): base embebida, HTTP sin TLS y el realm importado de un archivo del repositorio en cada
+  arranque (se pierden los cambios hechos en la consola). En producción iría `start` con su propia base, TLS, hostname configurado y los
+  secretos de los clientes fuera del repositorio. El usuario administrador es `admin`/`admin`.
+- **Los endpoints de Actuator (`health`, `info`, `prometheus`) y la documentación de la API no piden token.** Prometheus y los
+  healthchecks los leen sin credenciales; en Compose solo se publican en la máquina local. En producción `/actuator/prometheus` iría en
+  un puerto de gestión aparte, solo visible dentro de la red, o con su propia autenticación.
 - **La reversión necesita fondos en el destino.** Como el dinero se mueve al crear el pago, si el destino ya lo gastó, un `payment.failed` responde 422 y el pago sigue `PENDING`
   (nada queda a medias y el proveedor puede reintentar). Un sistema real modelaría retenciones (*holds*), saldos disponibles vs. contables o un proceso de recuperación (*clawback*).
 - **Sin conversión de monedas.** Un pago solo ocurre entre cuentas de la misma moneda (`CRC` o `USD`); lo contrario responde 422.
@@ -458,6 +520,8 @@ Esto es un **proyecto de portafolio**, no un sistema listo para producción. Sin
 - **Tempo, con 512 MiB, deja de responder después de unos 10 minutos seguidos de carga alta**, también a 100 pagos/s (medido en los runners
   de GitHub). Con sobrecarga rechaza spans (límites de ingesta) en lugar de recibirlo todo, pero eso no evita la caída. Los pagos no se ven
   afectados: se pierden trazas. Sospecha sin confirmar: la compactación. En Kubernetes (P4) la sonda de `/ready` lo reinicia.
+- **La API queda justa de memoria con OAuth2.** Spring Security suma unos 23 MiB de memoria propia (475 MiB a 100 pagos/s). En la cuenta
+  caliente de P2, sin seguridad, llegaba a 482–490 MiB de 512: con OAuth2 quedaría al límite. No se midió todavía.
 - **Pausas de GC con carga.** La API usa Serial GC (la JVM lo elige con 512 MiB): un Full GC de code cache al principio y uno de *old gen*
   cada ~30 minutos a 100 pagos/s frenan unos 140–240 ms. G1 los evitaría, pero con el agente de OpenTelemetry a la API le quedan 22–30 MiB
   libres en el peor caso; queda para reevaluar con más memoria.
@@ -465,7 +529,7 @@ Esto es un **proyecto de portafolio**, no un sistema listo para producción. Sin
   la CPU y el agente (ver `docs/rendimiento.md`).
 - **Las cifras de rendimiento son de runners compartidos** con k6 en la misma máquina que el sistema, y el procesador cambia de corrida a
   corrida: sirven para comparar entre sí, no como capacidad de producción.
-- **Configuración de desarrollo:** `docker-compose.yml` expone PostgreSQL y RabbitMQ con contraseñas por defecto, el secreto del webhook tiene un valor de desarrollo,
+- **Configuración de desarrollo:** `docker-compose.yml` expone PostgreSQL y RabbitMQ con contraseñas por defecto, el secreto del webhook y los de los clientes de Keycloak tienen valores de desarrollo (en `keycloak/realm-payments.json`),
   Grafana deja entrar sin login como Viewer y `/actuator/prometheus` no pide credenciales. No usar así fuera de una máquina local.
 - **Versión de Spring Boot:** el proyecto usa Spring Boot **3.5.16**, la última línea 3.x, tal como se pidió. Spring Initializr ya solo ofrece la línea 4.x, así que migrar es el siguiente paso natural.
 - **No hay listados ni paginación**, ni historial de cuentas, ni endpoint para consultar el ledger (se verifica en las pruebas con SQL).

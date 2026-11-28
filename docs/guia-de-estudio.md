@@ -584,6 +584,69 @@ Para métricas, `prom-client` con un endpoint `/metrics` cumple el papel de Micr
    el agente, y lo documenté como no explicado en lugar de abrir una investigación sin fin. Y Tempo, que con 512 MiB cae después de
    unos 10 minutos de carga alta: es un límite conocido, con la compactación como sospecha.
 
+## 16. Seguridad: OAuth2, JWT y Keycloak
+
+**Lo nuevo, explicado desde cero.**
+- **Autenticación y autorización.** Autenticar es saber *quién* llama; autorizar es decidir *qué* puede hacer. 401 = no sé quién sos
+  (falta el token o no vale); 403 = sé quién sos, pero no podés hacer esto.
+- **OAuth2** es un estándar para que un cliente obtenga un **token de acceso** de un **servidor de autorización** (aquí Keycloak) y lo
+  presente a un **servidor de recursos** (la API). Tiene varios "flujos"; aquí se usa **client credentials**: el cliente es un servidor
+  (el backend del comercio), se autentica con su `client_id` y su secreto y recibe un token a su nombre, sin usuario ni navegador.
+- **JWT** (JSON Web Token): tres partes en Base64 separadas por puntos, `cabecera.claims.firma`. Los *claims* dicen quién lo emitió
+  (`iss`), para quién es (`aud`), a qué cliente se le dio (`azp`), cuándo vence (`exp`) y aquí también los roles (`roles`). La firma
+  (RS256: RSA con SHA-256) la hace Keycloak con su clave **privada**; cualquiera con la clave **pública** puede comprobar que el token
+  no fue alterado. Por eso la API no necesita preguntarle nada a Keycloak por cada pedido.
+- **JWKS** (JSON Web Key Set): la lista de claves públicas que Keycloak publica en `/protocol/openid-connect/certs`. Cada token dice en
+  su cabecera (`kid`) con qué clave se firmó. La API baja el JWKS una vez y lo guarda en caché.
+- **Bearer token**: el token va en el header `Authorization: Bearer <jwt>`. "Bearer" = portador: quien lo tiene, lo usa. Si se filtra,
+  sirve hasta que vence; por eso vence rápido (5 minutos aquí).
+- **Keycloak** es un servidor de identidad de código abierto: guarda *realms* (espacios aislados), clientes, roles y usuarios, y emite
+  los tokens. Los *mappers* deciden qué claims lleva cada token.
+
+**Qué hace en este proyecto.**
+- `keycloak/realm-payments.json`: el realm `payments` con los roles `pagos:crear` y `pagos:consultar`, el cliente `merchant-backend`
+  (los dos roles) y `merchant-solo-consulta` (solo consulta), cada uno con un mapper de audiencia (`payments-api` y `notifications-api`)
+  y otro que pone los roles en un claim `roles` de primer nivel. Compose lo importa al arrancar.
+- `security/SecurityConfig.java` (en los dos servicios): qué ruta pide qué rol, sin sesión ni CSRF. `ProblemSecurityHandlers.java`:
+  el 401 y el 403 como `application/problem+json`, con el header `WWW-Authenticate` del estándar.
+- `application.yml`: `spring.security.oauth2.resourceserver.jwt` con `jwk-set-uri` (claves por la red interna), `issuer-uri` (el emisor
+  que debe decir el token), `audiences` y de qué claim salen los roles. Spring Security valida firma, `exp`, `iss` y `aud` solo con esto.
+- Pruebas: `security/TestTokens.java` firma tokens con una clave RSA generada al arrancar y sirve la pública como JWKS desde un servidor
+  HTTP del JDK. `SecurityIntegrationTest` cubre cada 401 y cada 403. La prueba de humo pide tokens reales a Keycloak.
+
+**Comparación con NestJS.** Es como `@nestjs/passport` con `passport-jwt` y un `JwtStrategy` que valida contra el JWKS
+(`jwks-rsa`), más un `RolesGuard`. En Spring, la cadena de filtros de Spring Security hace las dos cosas antes de llegar al controlador.
+
+**Preguntas de entrevista.**
+1. *¿Qué diferencia hay entre 401 y 403?*
+   401: no hay identidad válida (sin token, vencido, firma mala, otro emisor u otra audiencia). 403: el token es válido pero le falta el
+   rol. Las pruebas cubren los dos, y los dos responden con el mismo formato de error que el resto de la API.
+2. *¿Por qué client credentials y no una API key?*
+   El token vence solo, lleva roles y audiencia, y lo emite un sistema que ya sabe rotar claves y revocar clientes. Una API key no vence,
+   no dice para qué sirve y habría que guardarla y rotarla en la base.
+3. *¿Cómo valida la API un token sin llamar a Keycloak?*
+   Con la clave pública: baja el JWKS una vez, lo guarda en caché y comprueba la firma en memoria. Después revisa `exp`, `iss` y `aud`.
+   Keycloak no está en el camino de cada pago. Si se cae, los tokens ya emitidos siguen valiendo mientras las claves estén en la
+   caché; cuando la caché vence y no puede renovarla, la API empieza a responder 401 (y los clientes tampoco pueden pedir tokens nuevos).
+4. *¿Para qué sirve la audiencia?*
+   Para que un token emitido para otro servicio no sirva aquí. Si el mismo Keycloak emite tokens para varias APIs, sin `aud` un token
+   para la API de reportes también abriría la de pagos.
+5. *¿Qué problema da Docker con el emisor y cómo lo resolviste?*
+   El host pide el token a `localhost:8180` y los contenedores a `keycloak:8080`: Keycloak pondría un `iss` distinto según quién pregunta
+   y la API rechazaría uno de los dos. Fijé el emisor con `KC_HOSTNAME` y le di a la API las claves por la red interna con
+   `jwk-set-uri`, comparando el `iss` contra un valor configurado en lugar de usar el descubrimiento.
+6. *¿Por qué las pruebas no levantan Keycloak?*
+   Porque firmar el token con una clave propia y servir la pública como JWKS prueba exactamente el mismo código de validación, en
+   milisegundos y sin otra dependencia. El Keycloak real se prueba una vez, en la prueba de humo de la CI.
+7. *¿Qué agujeros de autorización quedan?*
+   Dos, documentados con su solución: cualquier comercio con `pagos:crear` puede pagar desde cualquier cuenta (falta el dueño de la
+   cuenta), y la `Idempotency-Key` es global, así que un comercio que repite la clave de otro recibe la respuesta guardada del pago
+   ajeno, una fuga de datos. Se arregla ligando la clave al `azp` del token, con una migración de la clave primaria.
+8. *¿Validar el JWT en cada pago cuesta latencia?*
+   Verificar una firma RSA en memoria tarda microsegundos, contra milisegundos del pago. Lo que sí hay que mirar es la renovación de la
+   caché de claves: cada 5 minutos un pedido vuelve a bajar el JWKS. Se midió con 8 minutos de carga antes y después (ver
+   `docs/rendimiento.md`).
+
 ---
 
 ## Piezas complementarias

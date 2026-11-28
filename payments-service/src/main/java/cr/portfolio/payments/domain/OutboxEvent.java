@@ -3,17 +3,28 @@ package cr.portfolio.payments.domain;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
+import jakarta.persistence.PostLoad;
+import jakarta.persistence.PostPersist;
 import jakarta.persistence.Table;
+import jakarta.persistence.Transient;
 import java.time.Instant;
 import java.util.UUID;
+import org.springframework.data.domain.Persistable;
 
 /** Evento pendiente de publicar. Ver la migración V2 para el patrón completo. */
 @Entity
 @Table(name = "outbox_events")
-public class OutboxEvent {
+public class OutboxEvent implements Persistable<UUID> {
 
     @Id
     private UUID id;
+
+    /**
+     * El id se asigna en el código, así que Spring Data no puede deducir por el id si la fila es nueva y haría
+     * merge() (SELECT por id y después INSERT). Con esto save() hace persist() directo. No se guarda en la base.
+     */
+    @Transient
+    private boolean newEntity = true;
 
     @Column(name = "aggregate_type", nullable = false)
     private String aggregateType;
@@ -69,4 +80,11 @@ public class OutboxEvent {
     public Instant getCreatedAt() { return createdAt; }
     public Instant getPublishedAt() { return publishedAt; }
     public String getTraceParent() { return traceParent; }
+
+    @Override
+    public boolean isNew() { return newEntity; }
+
+    @PostPersist
+    @PostLoad
+    void markNotNew() { this.newEntity = false; }
 }

@@ -5,16 +5,27 @@ import jakarta.persistence.Entity;
 import jakarta.persistence.EnumType;
 import jakarta.persistence.Enumerated;
 import jakarta.persistence.Id;
+import jakarta.persistence.PostLoad;
+import jakarta.persistence.PostPersist;
 import jakarta.persistence.Table;
+import jakarta.persistence.Transient;
 import java.time.Instant;
 import java.util.UUID;
+import org.springframework.data.domain.Persistable;
 
 @Entity
 @Table(name = "payments")
-public class Payment {
+public class Payment implements Persistable<UUID> {
 
     @Id
     private UUID id;
+
+    /**
+     * El id se asigna en el código, así que Spring Data no puede deducir por el id si la fila es nueva y haría
+     * merge() (SELECT por id y después INSERT). Con esto save() hace persist() directo. No se guarda en la base.
+     */
+    @Transient
+    private boolean newEntity = true;
 
     @Column(name = "source_account_id", nullable = false)
     private UUID sourceAccountId;
@@ -74,4 +85,11 @@ public class Payment {
     public PaymentStatus getStatus() { return status; }
     public Instant getCreatedAt() { return createdAt; }
     public Instant getUpdatedAt() { return updatedAt; }
+
+    @Override
+    public boolean isNew() { return newEntity; }
+
+    @PostPersist
+    @PostLoad
+    void markNotNew() { this.newEntity = false; }
 }

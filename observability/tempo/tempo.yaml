@@ -15,12 +15,15 @@ distributor:
         grpc:
           endpoint: 0.0.0.0:4317
 
+# Memoria (512 MiB): Tempo arma en memoria cada bloque al cerrarlo. Con bloques de 5 minutos tocaba el límite en cada
+# cierre a 100 pagos/s, y con 24 h de retención los bloques se acumulaban hasta que compactarlos lo colgaba (P2, ver
+# docs/rendimiento.md). Bloques de 1 minuto y 2 horas de retención: picos más chicos y un tope a lo que se acumula.
 ingester:
-  max_block_duration: 5m
+  max_block_duration: 1m
 
 compactor:
   compaction:
-    block_retention: 24h      # entorno local: un día de trazas alcanza
+    block_retention: 2h       # entorno local: las trazas de más de 2 horas no se ven (ver "Límites" en el README)
 
 storage:
   trace:

@@ -417,6 +417,10 @@ Esto es un **proyecto de portafolio**, no un sistema listo para producción. Sin
 - **Observabilidad sin alertas ni logs centralizados.** Hay métricas, dashboard y trazas de punta a punta, pero no hay reglas de alerta (Alertmanager) ni logs en un backend
   (siguen en `docker compose logs`). Las trazas viven en el contenedor de Tempo y se pierden al recrearlo. Sin OpenTelemetry Collector: los agentes exportan directo a Tempo.
   Se trazan el 100 % de las peticiones (sin muestreo). Tampoco hay limitación de tasa (*rate limiting*).
+- **Las trazas de más de 2 horas no se ven.** Tempo tiene 512 MiB y arma en memoria cada bloque al cerrarlo: con bloques de 5 minutos tocaba
+  el límite a 100 pagos/s y, con 24 horas de retención, los bloques acumulados lo terminaron colgando (P2). Ahora cierra bloques de 1 minuto y
+  borra lo que tiene más de 2 horas. Para un entorno local alcanza; en producción el almacenamiento de trazas iría a un backend con disco propio.
+  Un Tempo colgado sigue "running" para Docker: lo delata `up{job="tempo"}` en Prometheus (panel "Tempo arriba" y comprobación en la CI).
 - **Configuración de desarrollo:** `docker-compose.yml` expone PostgreSQL y RabbitMQ con contraseñas por defecto, el secreto del webhook tiene un valor de desarrollo,
   Grafana deja entrar sin login como Viewer y `/actuator/prometheus` no pide credenciales. No usar así fuera de una máquina local.
 - **Versión de Spring Boot:** el proyecto usa Spring Boot **3.5.16**, la última línea 3.x, tal como se pidió. Spring Initializr ya solo ofrece la línea 4.x, así que migrar es el siguiente paso natural.

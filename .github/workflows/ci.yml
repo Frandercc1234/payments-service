@@ -55,6 +55,9 @@ jobs:
       - name: La traza del pago cruza API, relay y consumidor (Tempo)
         run: ./scripts/verify-trace.sh "$(cat /tmp/smoke-payment-id)"
 
+      - name: Tempo sigue respondiendo (Prometheus lo lee)
+        run: ./scripts/check-tempo-up.sh
+
       - name: Prometheus lee las métricas del dashboard
         run: |
           for q in payments_accepted_total outbox_events_pending rabbitmq_detailed_queue_messages; do

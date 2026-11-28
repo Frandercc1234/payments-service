@@ -97,6 +97,11 @@ jobs:
           done
           if [ -n "$failed" ]; then echo "Corridas que no cumplieron el umbral (o fallaron):$failed"; exit 1; fi
 
+      # Donde se colgó Tempo en P2: al final de varias corridas seguidas. Si no responde, el workflow falla.
+      - name: Tempo sigue respondiendo (Prometheus lo lee)
+        if: always()
+        run: ./scripts/check-tempo-up.sh
+
       - name: Resumen en la página de la corrida
         if: always()
         run: |

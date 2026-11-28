@@ -66,3 +66,9 @@ for span in "POST /payments" "outbox_events" "outbox relay payment.created" "pub
 done
 [ "$fail" -eq 0 ] || exit 1
 echo "OK: traza $TRACE_ID de punta a punta ($TEMPO/api/traces/$TRACE_ID)"
+
+# Qué spans tiene la traza (cantidad y nombre). Con la instrumentación JDBC cada sentencia SQL es un span propio:
+# aquí se ve, por ejemplo, si antes de cada INSERT aparece un SELECT de la misma tabla.
+echo "Spans de la traza (cantidad, nombre):"
+printf '%s' "$TRACE" | grep -o '"name":"[^"]*"' | sed -E 's/"name":"(.*)"/\1/' | grep -v -E '^(io\.opentelemetry|cr\.portfolio)' \
+  | sort | uniq -c | sort -k2 | sed 's/^/   /'

@@ -6,6 +6,12 @@ x-otel: &otel
   OTEL_TRACES_EXPORTER: otlp
   OTEL_EXPORTER_OTLP_ENDPOINT: http://tempo:4318
   OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+  # Sin los spans de Spring Data ni de Hibernate: cada operación de base aparecía tres veces anidada (repositorio,
+  # sesión de Hibernate y sentencia JDBC). Quedan HTTP, cada sentencia JDBC una por una, RabbitMQ y el relay: la mitad
+  # de spans por pago (de ~47 a ~25) sin perder la traza de punta a punta. Se pierde el nombre del método del
+  # repositorio y la duración del commit de Hibernate.
+  OTEL_INSTRUMENTATION_SPRING_DATA_ENABLED: "false"
+  OTEL_INSTRUMENTATION_HIBERNATE_ENABLED: "false"
 
 services:
   postgres:
@@ -97,8 +103,6 @@ services:
       OTEL_INSTRUMENTATION_SPRING_SCHEDULING_ENABLED: "false"
       OTEL_INSTRUMENTATION_JDBC_ENABLED: "false"
       OTEL_INSTRUMENTATION_JDBC_DATASOURCE_ENABLED: "false"
-      OTEL_INSTRUMENTATION_HIBERNATE_ENABLED: "false"
-      OTEL_INSTRUMENTATION_SPRING_DATA_ENABLED: "false"
     mem_limit: 512m
 
   notifications:
@@ -131,6 +135,10 @@ services:
   tempo:
     image: grafana/tempo:2.10.10
     command: ["-config.file=/etc/tempo.yaml"]
+    environment:
+      # Tempo está escrito en Go: sin esto el runtime de Go no sabe del límite del contenedor y, cerca del tope,
+      # puede quedarse recolectando basura sin parar. ~88 % de los 512 MiB.
+      GOMEMLIMIT: 450MiB
     volumes:
       - ./observability/tempo/tempo.yaml:/etc/tempo.yaml:ro
     ports:

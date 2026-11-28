@@ -45,3 +45,39 @@ dedicado eso es razonable; en un contenedor que comparte 6 núcleos con la API y
 Un tercio menos de CPU en reposo (unos 20 puntos de un núcleo). La dispersión es grande: estas mediciones se hicieron con Windows
 escaso de memoria, que también mete ruido en la CPU. El costo del cambio es una latencia algo mayor para despertar un scheduler
 dormido, despreciable frente a los milisegundos de una petición HTTP con base de datos.
+
+### Tempo se colgaba a 100 pagos/s (y seguía "running")
+
+En la ronda de cinco barridos, Tempo (512 MiB) llegó a su límite en la corrida 1, dejó de responder a mitad de la corrida 2 y no volvió a
+responder en las corridas 3 a 5. Docker lo mostraba como `running`, sin OOM ni reinicios. El agente de OpenTelemetry llenó su cola (2.048
+spans) y descartó alrededor de un millón de spans por corrida. **Los pagos no se vieron afectados:** el agente exporta en segundo plano y,
+si no puede, descarta; la p95 de las corridas sin trazas fue casi igual a la de la corrida con trazas.
+
+Diagnóstico (100 pagos/s durante 8 minutos, con Tempo recién creado, cuatro variantes):
+
+| Variante | Spans recibidos | Descartados por el agente | Memoria máxima de Tempo por minuto (MiB) |
+|---|---:|---:|---|
+| Como estaba | 2.230.121 | 341 | 56, 175, 222, 267, **512**, 303, 344, 387, 427, **512** |
+| `GOMEMLIMIT=450MiB` | 2.232.877 | 0 | 53, 176, 221, 267, **512**, 334, 383, 417, 454, **512** |
+| Sin spans de Spring Data ni Hibernate | 1.167.197 | 0 | 54, 136, 164, 193, **512**, 293, 325, 364, 396, **512** |
+| Las dos | 1.166.266 | 0 | 52, 132, 171, 201, **512**, 284, 319, 355, 381, **512** |
+
+- Las cuatro tocan el límite en el mismo momento, cada ~5 minutos: coincide con `max_block_duration: 5m`. Al cerrar un bloque Tempo lo
+  arma en memoria, y eso no depende tanto de cuántos spans llegan.
+- Con Tempo recién creado no se cuelga. El cuelgue vino de la **acumulación**: con 24 h de retención, cada corrida empezaba con los bloques
+  de la anterior, y compactarlos pedía cada vez más memoria.
+
+Arreglo (sin subir el límite): bloques de 1 minuto y 2 horas de retención (`observability/tempo/tempo.yaml`), `GOMEMLIMIT=450MiB` y sin los
+spans de Spring Data ni de Hibernate (de ~47 a ~25 spans por pago; JDBC sigue mostrando cada sentencia). **Costo: las trazas de más de
+2 horas no se ven**, y en la traza ya no aparecen el nombre del método del repositorio ni la duración del `commit` de Hibernate.
+
+Visibilidad: Prometheus lee `/metrics` de Tempo; si Tempo se cuelga, `up{job="tempo"}` queda en 0. Lo muestra el panel "Tempo arriba" y lo
+comprueban la CI (después de la prueba de humo) y el final del workflow de carga (`scripts/check-tempo-up.sh`). Se descartó meter un binario
+estático (busybox) en la imagen de Tempo para un healthcheck de Compose: suma una herramienta y una imagen propia que mantener; en
+Kubernetes (P4) la sonda HTTP a `/ready` no necesita ningún binario.
+
+## Señales extra durante las mediciones (override de carga)
+
+Desde la ronda de cinco barridos, el workflow de carga usa `load/compose.carga.yml`: log de GC y safepoints de la API, métricas propias del
+agente (spans descartados y exportados) y Prometheus leyendo la API, el agente y Tempo cada 1 s. No cambia ningún límite, pero agrega un
+poco de trabajo a las JVM y a Prometheus: las corridas con override no son exactamente las mismas condiciones que las de la primera ronda.

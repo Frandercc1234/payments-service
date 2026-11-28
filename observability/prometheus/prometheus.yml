@@ -21,3 +21,9 @@ scrape_configs:
       family: ["queue_coarse_metrics"]
     static_configs:
       - targets: ["rabbitmq:15692"]
+
+  # Tempo: su /metrics. Si Tempo se cuelga (le pasó en P2 sin morir: Docker lo seguía mostrando "running"), Prometheus
+  # no lo puede leer y marca up{job="tempo"} = 0. Lo muestra el panel "Tempo arriba" y lo comprueba la CI.
+  - job_name: tempo
+    static_configs:
+      - targets: ["tempo:3200"]

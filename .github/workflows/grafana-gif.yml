@@ -1,0 +1,95 @@
+name: GIF del dashboard (manual)
+
+# P6: el GIF del dashboard de Grafana con tráfico, para el README. Se genera aquí y no en la máquina de desarrollo: el
+# stack completo con Keycloak usa unos 2,5-2,9 GB y esa máquina tenía 610 MB libres con todo apagado.
+#
+# Levanta el stack, corre un barrido corto (5 pagos/s de calentamiento, después 25 y 50 pagos/s) y, mientras tanto, saca una
+# captura del dashboard cada 5 s con el Google Chrome que trae el runner (sin interfaz). ffmpeg arma el GIF. El rango de
+# tiempo del dashboard es FIJO (el de la corrida entera), así el gráfico se ve avanzar de izquierda a derecha y el eje de
+# tiempo no se reescala en cada cuadro.
+on:
+  workflow_dispatch:
+    inputs:
+      duracion_gif:
+        description: "Duración del GIF en segundos (la velocidad se calcula con la cantidad de capturas)"
+        default: "18"
+
+permissions:
+  contents: read
+
+jobs:
+  gif:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Chrome y ffmpeg
+        run: |
+          google-chrome --version
+          if ! command -v ffmpeg >/dev/null; then
+            echo "ffmpeg no viene en la imagen: se instala de los repositorios de Ubuntu"
+            sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg >/dev/null
+          fi
+          ffmpeg -version | head -1
+
+      - name: Levantar el stack
+        run: docker compose up -d --build --wait --wait-timeout 420
+
+      - name: Descargar k6
+        run: docker pull -q grafana/k6:1.8.3
+
+      - name: Carga y capturas del dashboard
+        env:
+          RATES: "25,50"
+          STEP_SECONDS: "120"
+          KEEP_GRAFANA: "1"
+        run: |
+          mkdir -p gif/frames
+          # Rango fijo: desde ahora hasta el final previsto del barrido (90 s de calentamiento + 2 x 120 s + margen).
+          FROM=$(( $(date +%s) * 1000 ))
+          TO=$(( FROM + 360 * 1000 ))
+          URL="http://localhost:3000/d/payments-overview/?orgId=1&from=${FROM}&to=${TO}&kiosk"
+          echo "$URL" > gif/url.txt
+          (
+            i=0
+            while [ ! -e gif/stop ]; do
+              start=$(date +%s)
+              # --virtual-time-budget: tiempo para que Grafana pida los datos y dibuje los paneles antes de la captura.
+              timeout 30 google-chrome --headless=new --no-sandbox --disable-gpu --hide-scrollbars \
+                --window-size=1440,1000 --virtual-time-budget=15000 \
+                --screenshot="gif/frames/f-$(printf '%03d' "$i").png" "$URL" >/dev/null 2>&1 || true
+              i=$((i + 1))
+              sleep $(( 5 - ($(date +%s) - start) > 0 ? 5 - ($(date +%s) - start) : 0 ))
+            done
+          ) &
+          CAPTURE=$!
+          ./scripts/load-test.sh sweep gif || echo "load-test.sh terminó con error (se arma el GIF igual)"
+          sleep 10                      # un par de cuadros más con la carga ya terminada
+          touch gif/stop; wait "$CAPTURE" || true
+          ls gif/frames | wc -l
+
+      - name: Armar el GIF
+        run: |
+          n=$(ls gif/frames/*.png | wc -l)
+          fps=$(awk -v n="$n" -v d="${{ inputs.duracion_gif }}" 'BEGIN { f = n / d; if (f < 1) f = 1; printf "%.2f", f }')
+          echo "$n capturas a $fps cuadros/s = ~${{ inputs.duracion_gif }} s"
+          # Paleta generada a partir de los cuadros: colores fieles y un archivo chico.
+          ffmpeg -loglevel error -y -framerate "$fps" -pattern_type glob -i 'gif/frames/*.png' \
+            -vf "scale=1200:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4" \
+            -loop 0 gif/grafana-carga.gif
+          ls -l gif/grafana-carga.gif
+
+      - name: Subir el GIF y las capturas
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: grafana-gif-${{ github.run_id }}
+          path: |
+            gif/
+            load/results/
+          retention-days: 14
+
+      - name: Apagar
+        if: always()
+        run: docker compose down -v

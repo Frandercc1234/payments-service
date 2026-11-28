@@ -105,7 +105,8 @@ done
 curl -fsS http://localhost:8082/actuator/health >/dev/null || { echo "La API no arrancó" >&2; exit 1; }
 
 echo "3) Grafana apagada durante la medición (solo dibuja: las trazas van a Tempo y las métricas a Prometheus)"
-compose stop grafana >/dev/null 2>&1 || true
+# KEEP_GRAFANA=1 la deja encendida (el workflow del GIF captura el dashboard mientras corre la carga).
+if [ "${KEEP_GRAFANA:-0}" != 1 ]; then compose stop grafana >/dev/null 2>&1 || true; fi
 trap 'compose start grafana >/dev/null 2>&1 || true' EXIT
 # Lecturas por índice y filas insertadas por tabla (pg_stat_user_tables, acumulados; se reporta la diferencia).
 # Un SELECT por id antes de cada INSERT (merge en lugar de persist) se ve como una lectura por índice por fila insertada.

@@ -52,6 +52,11 @@ management:
     health:
       probes:
         enabled: true
+      # Kubernetes (P4): readiness = puede atender pagos, así que incluye la base; liveness no, para que una base caída
+      # saque al pod del Service sin reiniciarlo en bucle (reiniciarlo no arregla la base).
+      group:
+        readiness:
+          include: readinessState,db
   metrics:
     tags:
       application: ${spring.application.name}

@@ -192,6 +192,9 @@ prom_range hikari-active 'hikaricp_connections_active{job="payments-api"}'
 prom_range tomcat-busy 'tomcat_threads_busy_threads{job="payments-api"}'
 prom_range spans-agent '{job="otel-agent", __name__=~"(?i).*(processedspans|span_processor|exporter|queuesize|spans).*"}'
 prom_range tempo-go-mem '{job="tempo", __name__=~"go_memstats_heap_inuse_bytes|process_resident_memory_bytes"}'
+# p95 por segundo medida DENTRO de la API (histograma de Micrometer, leído cada 1 s): comparada con la de k6 dice si
+# el tiempo de una ráfaga se va en la API o fuera de ella (red de Docker, aceptación de conexiones, el propio k6).
+prom_range api-p95 'histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{job="payments-api", uri="/payments", method="POST"}[2s])))'
 prom_range outbox '{job="payments-api", __name__=~"outbox_events_pending|outbox_oldest_pending_age_seconds"}'
 prom_range spans-tempo '{job="tempo", __name__=~"tempo_(distributor_spans_received_total|distributor_bytes_received_total|discarded_spans_total|ingester_live_traces)"}'
 CGROUP_AFTER="$(cgroup_snapshot)"

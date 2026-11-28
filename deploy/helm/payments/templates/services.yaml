@@ -28,6 +28,7 @@ spec:
     metadata:
       labels: {{- include "payments.labels" (dict "name" "api") | nindent 8 }}
     spec:
+      enableServiceLinks: false   # ver _helpers.tpl: sin variables RABBITMQ_PORT=tcp://... que rompen a Spring
       initContainers: {{- include "payments.waitForPostgres" . | nindent 8 }}
       containers:
         - name: api
@@ -64,6 +65,7 @@ spec:
     metadata:
       labels: {{- include "payments.labels" (dict "name" "outbox-relay") | nindent 8 }}
     spec:
+      enableServiceLinks: false   # ver _helpers.tpl: sin variables RABBITMQ_PORT=tcp://... que rompen a Spring
       initContainers:
         # El esquema lo crea la API (Flyway): el relay espera a que la API esté lista.
         - name: wait-for-api
@@ -129,6 +131,7 @@ spec:
     metadata:
       labels: {{- include "payments.labels" (dict "name" "notifications") | nindent 8 }}
     spec:
+      enableServiceLinks: false   # ver _helpers.tpl: sin variables RABBITMQ_PORT=tcp://... que rompen a Spring
       initContainers: {{- include "payments.waitForPostgres" . | nindent 8 }}
       containers:
         - name: notifications

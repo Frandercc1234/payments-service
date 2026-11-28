@@ -26,6 +26,7 @@ spec:
       annotations:
         checksum/config: {{ .Values.files.tempo | sha256sum }}
     spec:
+      enableServiceLinks: false   # ver _helpers.tpl: sin variables RABBITMQ_PORT=tcp://... que rompen a Spring
       containers:
         - name: tempo
           image: {{ .Values.images.tempo }}
@@ -88,6 +89,7 @@ spec:
       annotations:
         checksum/config: {{ .Values.files.prometheus | sha256sum }}
     spec:
+      enableServiceLinks: false   # ver _helpers.tpl: sin variables RABBITMQ_PORT=tcp://... que rompen a Spring
       containers:
         - name: prometheus
           image: {{ .Values.images.prometheus }}
@@ -137,6 +139,7 @@ spec:
     metadata:
       labels: {{- include "payments.labels" (dict "name" "grafana") | nindent 8 }}
     spec:
+      enableServiceLinks: false   # ver _helpers.tpl: sin variables RABBITMQ_PORT=tcp://... que rompen a Spring
       containers:
         - name: grafana
           image: {{ .Values.images.grafana }}

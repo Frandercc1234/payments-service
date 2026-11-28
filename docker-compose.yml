@@ -1,5 +1,6 @@
 # Límites de memoria: la máquina de desarrollo tiene 7,4 GB y Docker Desktop recibe la mitad. Cada JVM tiene
-# 512 MB (heap = 75 % de eso). Con Keycloak (P3) el stack usa unos 2,4 GB y la suma de límites ronda 2,9 GB (ver README).
+# 512 MB (heap = 75 % de eso), salvo la API: 608 MB con el heap fijo en 384 MB (P4). Con Keycloak el stack usa unos 2,4 GB
+# y la suma de límites ronda 3 GB (ver README). Los límites son techos: no reservan memoria.
 x-otel: &otel
   # El agente Java exporta las trazas por OTLP/HTTP directo a Tempo. Métricas y logs no van por OTLP:
   # las métricas las lee Prometheus de /actuator/prometheus y los logs quedan en la salida estándar.
@@ -73,10 +74,12 @@ services:
       # Memoria (P2, docs/rendimiento.md): Serial GC (la JVM lo elige sola con 512 MiB). El umbral de metaspace por encima
       # de los ~129 MiB que usa con el agente y el heap inicial igual al que ya reserva con carga evitan los Full GC del
       # arranque. No mejora la latencia con carga. load/compose.carga.yml repite estas opciones (la variable se reemplaza).
-      JDK_JAVA_OPTIONS: "-Xms144m -XX:MetaspaceSize=160m"
+      # -Xmx fijo (P4): con el límite de 608 MiB el 75 % automático subiría el heap y se comería el margen de fuera del heap.
+      JDK_JAVA_OPTIONS: "-Xms144m -Xmx384m -XX:MetaspaceSize=160m"
     ports:
       - "8082:8080"      # en el host 8082 (el 8080 suele estar ocupado); dentro de la red sigue siendo api:8080
-    mem_limit: 512m
+    # Memoria propia máxima medida (cuenta caliente con OAuth2, P4): 506 MiB; + 20 % = 608 MiB. Ver docs/rendimiento.md.
+    mem_limit: 608m
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health | grep -q '\"status\":\"UP\"'"]
       interval: 5s

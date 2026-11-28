@@ -41,9 +41,11 @@ api:
   # Heap fijo: con un límite mayor que 512Mi, el 75 % automático subiría el heap máximo y se comería el margen, que hace
   # falta fuera del heap (metaspace, code cache, hilos, agente de OpenTelemetry). Ver docs/rendimiento.md (P4).
   javaOptions: "-Xms144m -Xmx384m -XX:MetaspaceSize=160m"
+  # Límite = memoria propia máxima medida + 20 %: 506 MiB en la cuenta caliente con OAuth2 (30 clientes, 5 minutos,
+  # P4) x 1,2 = 607 -> 608Mi. Con 512 Mi quedaba a 6 MiB del límite (docs/rendimiento.md).
   resources:
     requests: { cpu: 250m, memory: 512Mi }
-    limits: { memory: 640Mi }
+    limits: { memory: 608Mi }
 
 relay:
   resources:

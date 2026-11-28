@@ -1,3 +1,10 @@
+{{/*
+enableServiceLinks: false en todos los pods. Por defecto Kubernetes inyecta una variable por cada Service del
+namespace, como RABBITMQ_PORT=tcp://10.96.3.158:5672. Spring lee ${RABBITMQ_PORT} como el puerto del broker y no
+arranca ("Could not bind properties to RabbitProperties"): pasó en la primera corrida de k8s.yml. Los servicios se
+encuentran por DNS (rabbitmq, postgres, keycloak...), así que esas variables no hacen falta.
+*/}}
+
 {{/* Etiquetas comunes y selector de cada componente. */}}
 {{- define "payments.labels" -}}
 app.kubernetes.io/name: {{ .name }}

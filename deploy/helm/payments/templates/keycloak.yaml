@@ -25,6 +25,7 @@ spec:
       annotations:
         checksum/realm: {{ .Values.files.realm | sha256sum }}   # un realm nuevo reinicia el pod y se vuelve a importar
     spec:
+      enableServiceLinks: false   # ver _helpers.tpl: sin variables RABBITMQ_PORT=tcp://... que rompen a Spring
       containers:
         - name: keycloak
           image: {{ .Values.images.keycloak }}

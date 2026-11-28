@@ -23,6 +23,7 @@ spec:
     metadata:
       labels: {{- include "payments.labels" (dict "name" "postgres") | nindent 8 }}
     spec:
+      enableServiceLinks: false   # ver _helpers.tpl: sin variables RABBITMQ_PORT=tcp://... que rompen a Spring
       containers:
         - name: postgres
           image: {{ .Values.images.postgres }}
@@ -85,6 +86,7 @@ spec:
     metadata:
       labels: {{- include "payments.labels" (dict "name" "rabbitmq") | nindent 8 }}
     spec:
+      enableServiceLinks: false   # ver _helpers.tpl: sin variables RABBITMQ_PORT=tcp://... que rompen a Spring
       containers:
         - name: rabbitmq
           image: {{ .Values.images.rabbitmq }}

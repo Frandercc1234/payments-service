@@ -24,6 +24,9 @@ on:
       segundos:
         description: "sweep: duración de cada escalón; constant: duración del tramo medido (segundos)"
         default: "120"
+      usuarios:
+        description: "hot: clientes concurrentes de cada escalón, separados por coma"
+        default: "1,10,30"
       tasa:
         description: "constant: pagos por segundo; spike: tasa base (el pico es 5 veces esa tasa)"
         default: "25"
@@ -79,6 +82,7 @@ jobs:
           RATES: ${{ inputs.escalones }}
           STEP_SECONDS: ${{ inputs.segundos }}
           SECONDS_MEASURED: ${{ inputs.segundos }}
+          VUS: ${{ inputs.usuarios }}
           RATE: ${{ inputs.tasa }}
           BASE_RATE: ${{ inputs.tasa }}
           WARMUP_SECONDS: ${{ inputs.calentamiento }}

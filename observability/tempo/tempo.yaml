@@ -21,6 +21,17 @@ distributor:
 ingester:
   max_block_duration: 1m
 
+# Límites de ingesta: con más de lo que entra en 512 MiB, Tempo rechaza (el agente descarta esos spans) en lugar de
+# colgarse. Medido en P2 (docs/rendimiento.md): a 100 pagos/s llegan ~2.450 spans/s con ~3.350 trazas vivas; en el pico
+# 50 -> 250, ~5.600 trazas vivas con 279 MiB de memoria propia; en la cuenta caliente (~530 pagos/s, ~12.000 spans/s)
+# las 10.000 trazas vivas por defecto llevaron la memoria propia a ~500 MiB y Tempo se colgó.
+overrides:
+  defaults:
+    ingestion:
+      max_traces_per_user: 6000        # por encima del pico medido (5.600) y lejos de las 10.000 que lo colgaron
+      rate_limit_bytes: 2000000        # ~2 MB/s: holgura sobre 100 pagos/s, muy por debajo de la cuenta caliente
+      burst_size_bytes: 6000000        # deja pasar unos segundos de pico sin rechazar
+
 compactor:
   compaction:
     block_retention: 2h       # entorno local: las trazas de más de 2 horas no se ven (ver "Límites" en el README)

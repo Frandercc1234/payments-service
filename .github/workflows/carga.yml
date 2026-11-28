@@ -10,7 +10,7 @@ on:
         description: "sweep (barrido), constant (carga constante con umbral), spike (pico) o hot (cuenta caliente)"
         default: "sweep"
       variantes:
-        description: "Variantes a comparar, separadas por coma: base o archivos de load/variantes/ sin .yml (p. ej. base,gomemlimit)"
+        description: "Variantes a comparar, separadas por coma: base o archivos de load/variantes/ sin .yml (p. ej. base,sin-agente)"
         default: "base"
       pares:
         description: "Opcional: pares escenario:variante separados por coma (p. ej. hot:base,sweep:sin-agente). Si se llena, reemplaza a escenario y variantes"

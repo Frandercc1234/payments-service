@@ -1,7 +1,7 @@
 # Secretos locales (copiar .env.example a .env)
 .env
 
-# Archivos temporales del navegador de Playwright (capturas de la documentación)
+# Archivos temporales del navegador de Playwright (capturas de docs/img/ tomadas en P1)
 .playwright-mcp/
 
 # Resultados crudos de las pruebas de carga (lo que vale se resume en docs/rendimiento.md)

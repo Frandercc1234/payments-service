@@ -710,6 +710,44 @@ proceso: la JVM tarda más en arrancar y pide más memoria fuera del heap, por e
    Porque no cuesta nada y se crea y se borra en cada corrida. No es un clúster real (un nodo, sin red ni almacenamiento de verdad),
    así que prueba los manifiestos y el arranque, no la alta disponibilidad.
 
+## 18. Cómo se verifica todo (y por qué en GitHub Actions)
+
+**Lo nuevo, explicado desde cero.**
+- **GitHub Actions** corre *workflows* (archivos YAML en `.github/workflows/`) en máquinas que GitHub presta (*runners*): Ubuntu, 4
+  núcleos y 16 GB. Cada corrida empieza de cero: lo que no está en el repositorio no existe. Por eso una corrida en verde prueba que el
+  sistema se levanta desde el código, no desde la máquina de alguien.
+- **Disparadores.** `push` corre en cada push; `workflow_dispatch` agrega el botón "Run workflow" para correrlo a mano con parámetros.
+- **Artefactos**: archivos que el workflow guarda al final (resultados de k6, el GIF) para bajarlos después.
+
+**Qué corre y cuándo.**
+
+| Workflow | Cuándo | Qué prueba |
+|---|---|---|
+| `ci.yml` | cada push | `mvnw verify` de los dos servicios (124 pruebas, con PostgreSQL y RabbitMQ reales); el stack de Compose; la prueba de humo con tokens reales; la traza en Tempo; Tempo arriba; las métricas en Prometheus; el umbral de carga; la memoria de Keycloak |
+| `k8s.yml` | cada push a `main` | clúster kind desde cero, el chart, las mismas pruebas de punta a punta, cero reinicios y la memoria de cada contenedor |
+| `carga.yml` | a mano | los escenarios de k6 (barrido, constante, pico, cuenta caliente), con variantes para comparar |
+| `grafana-gif.yml` | a mano | el GIF del dashboard con tráfico, para el README |
+
+**Por qué en Actions y no en la máquina de desarrollo.** La máquina tiene 7,4 GB de RAM y Docker Desktop recibe 3,5 GB. Con Keycloak,
+el stack usa unos 2,5–2,9 GB, y con todo apagado quedaban 610 MB libres: Windows paginaba la VM de Docker y las mediciones de carga no
+se podían comparar. Desde P3, las verificaciones de seguridad y de Kubernetes corren solo en Actions, y en la máquina de desarrollo no
+se levanta nada sin necesidad.
+
+**Preguntas de entrevista.**
+1. *¿Qué te asegura una corrida en verde de la CI?*
+   Que desde el código del commit se compilan los dos servicios, pasan las 124 pruebas contra bases y broker reales, el stack completo
+   arranca, un pago de punta a punta funciona con tokens reales y deja su traza, y el rendimiento no empeoró de forma grosera. Y lo
+   mismo en Kubernetes, en `k8s.yml`.
+2. *¿Por qué las pruebas de carga largas no corren en cada push?*
+   Porque duran de 10 a 60 minutos y su resultado depende del procesador que toque. En cada push corre un umbral corto que solo detecta
+   regresiones grandes; las mediciones van a mano, comparando corridas del mismo job.
+3. *¿Cómo hiciste el GIF del dashboard sin tu máquina?*
+   Un workflow manual levanta el stack, corre carga y saca una captura de Grafana cada 5 s con el Chrome sin interfaz que trae el runner,
+   con el rango de tiempo fijo para que el gráfico avance. `ffmpeg` arma el GIF y queda como artefacto.
+4. *¿Qué no prueba la CI?*
+   Un clúster de varios nodos, alta disponibilidad, tráfico real ni una red entre máquinas: k6 comparte la máquina con lo que mide, y kind
+   es un solo nodo. Está escrito en "Límites".
+
 ---
 
 ## Piezas complementarias

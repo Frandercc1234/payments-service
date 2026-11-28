@@ -1,0 +1,172 @@
+# Tempo, Prometheus y Grafana, con la misma configuración que en Compose (archivos pasados con --set-file).
+apiVersion: v1
+kind: Service
+metadata:
+  name: tempo
+  labels: {{- include "payments.labels" (dict "name" "tempo") | nindent 4 }}
+spec:
+  type: NodePort
+  selector: {{- include "payments.selector" (dict "name" "tempo") | nindent 4 }}
+  ports:
+    - { name: http, port: 3200, targetPort: http, nodePort: {{ .Values.nodePorts.tempo }} }
+    - { name: otlp-http, port: 4318, targetPort: otlp-http }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tempo
+  labels: {{- include "payments.labels" (dict "name" "tempo") | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{- include "payments.selector" (dict "name" "tempo") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "payments.labels" (dict "name" "tempo") | nindent 8 }}
+      annotations:
+        checksum/config: {{ .Values.files.tempo | sha256sum }}
+    spec:
+      containers:
+        - name: tempo
+          image: {{ .Values.images.tempo }}
+          imagePullPolicy: {{ .Values.pullPolicy }}
+          args: ["-config.file=/etc/tempo/tempo.yaml"]
+          env:
+            - { name: GOMEMLIMIT, value: 450MiB }
+          ports:
+            - { name: http, containerPort: 3200 }
+            - { name: otlp-http, containerPort: 4318 }
+          # /ready tarda unos segundos en responder al arrancar: hasta 2 minutos antes de que empiece la liveness.
+          startupProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 5
+            failureThreshold: 24
+          # El cuelgue conocido de P2 (Tempo deja de responder y sigue "running"): la liveness lo reinicia. Con 4
+          # fallas seguidas cada 15 s (un minuto sin responder), una consulta lenta suelta no lo reinicia.
+          livenessProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 4
+          readinessProbe:
+            httpGet: { path: /ready, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 5
+          resources: {{- toYaml .Values.tempo.resources | nindent 12 }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/tempo, readOnly: true }
+            - { name: data, mountPath: /tmp/tempo }
+      volumes:
+        - name: config
+          configMap: { name: tempo-config }
+        - name: data
+          emptyDir: {}          # igual que en Compose: las trazas se pierden al recrear el pod, a propósito
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+  labels: {{- include "payments.labels" (dict "name" "prometheus") | nindent 4 }}
+spec:
+  type: NodePort
+  selector: {{- include "payments.selector" (dict "name" "prometheus") | nindent 4 }}
+  ports:
+    - { name: http, port: 9090, targetPort: http, nodePort: {{ .Values.nodePorts.prometheus }} }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+  labels: {{- include "payments.labels" (dict "name" "prometheus") | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{- include "payments.selector" (dict "name" "prometheus") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "payments.labels" (dict "name" "prometheus") | nindent 8 }}
+      annotations:
+        checksum/config: {{ .Values.files.prometheus | sha256sum }}
+    spec:
+      containers:
+        - name: prometheus
+          image: {{ .Values.images.prometheus }}
+          imagePullPolicy: {{ .Values.pullPolicy }}
+          args: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus"]
+          ports:
+            - { name: http, containerPort: 9090 }
+          readinessProbe:
+            httpGet: { path: /-/ready, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /-/healthy, port: http }
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 4
+          resources: {{- toYaml .Values.prometheus.resources | nindent 12 }}
+          volumeMounts:
+            - { name: config, mountPath: /etc/prometheus, readOnly: true }
+            - { name: data, mountPath: /prometheus }
+      volumes:
+        - name: config
+          configMap: { name: prometheus-config }
+        - name: data
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  labels: {{- include "payments.labels" (dict "name" "grafana") | nindent 4 }}
+spec:
+  type: NodePort
+  selector: {{- include "payments.selector" (dict "name" "grafana") | nindent 4 }}
+  ports:
+    - { name: http, port: 3000, targetPort: http, nodePort: {{ .Values.nodePorts.grafana }} }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  labels: {{- include "payments.labels" (dict "name" "grafana") | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{- include "payments.selector" (dict "name" "grafana") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "payments.labels" (dict "name" "grafana") | nindent 8 }}
+    spec:
+      containers:
+        - name: grafana
+          image: {{ .Values.images.grafana }}
+          imagePullPolicy: {{ .Values.pullPolicy }}
+          env:
+            - name: GF_SECURITY_ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: payments-secrets, key: grafana-password } }
+            - { name: GF_AUTH_ANONYMOUS_ENABLED, value: "true" }
+            - { name: GF_AUTH_ANONYMOUS_ORG_ROLE, value: Viewer }
+            - { name: GF_USERS_VIEWERS_CAN_EDIT, value: "true" }
+            - { name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH, value: /var/lib/grafana/dashboards/payments-overview.json }
+            - { name: GF_ANALYTICS_REPORTING_ENABLED, value: "false" }
+            - { name: GF_ANALYTICS_CHECK_FOR_UPDATES, value: "false" }
+          ports:
+            - { name: http, containerPort: 3000 }
+          readinessProbe:
+            httpGet: { path: /api/health, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /api/health, port: http }
+            initialDelaySeconds: 60
+            periodSeconds: 15
+            failureThreshold: 4
+          resources: {{- toYaml .Values.grafana.resources | nindent 12 }}
+          volumeMounts:
+            - { name: datasources, mountPath: /etc/grafana/provisioning/datasources/datasources.yaml, subPath: datasources.yaml, readOnly: true }
+            - { name: datasources, mountPath: /etc/grafana/provisioning/dashboards/dashboards.yaml, subPath: dashboards.yaml, readOnly: true }
+            - { name: dashboards, mountPath: /var/lib/grafana/dashboards, readOnly: true }
+      volumes:
+        - name: datasources
+          configMap: { name: grafana-provisioning }
+        - name: dashboards
+          configMap: { name: grafana-dashboards }

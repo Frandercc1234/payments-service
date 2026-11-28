@@ -1,0 +1,80 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: payments-secrets
+  labels: {{- include "payments.labels" (dict "name" "secrets") | nindent 4 }}
+type: Opaque
+stringData:
+  db-password: {{ .Values.secrets.dbPassword | quote }}
+  notifications-db-password: {{ .Values.secrets.notificationsDbPassword | quote }}
+  rabbitmq-password: {{ .Values.secrets.rabbitmqPassword | quote }}
+  webhook-secret: {{ .Values.secrets.webhookSecret | quote }}
+  keycloak-admin-password: {{ .Values.secrets.keycloakAdminPassword | quote }}
+  grafana-password: {{ .Values.secrets.grafanaPassword | quote }}
+---
+# Cada ConfigMap es una copia, hecha al instalar, del archivo que usa Compose (--set-file en scripts/k8s-up.sh).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: keycloak-realm
+  labels: {{- include "payments.labels" (dict "name" "keycloak") | nindent 4 }}
+data:
+  realm-payments.json: |-
+{{ include "payments.required" (dict "key" "files.realm" "value" .Values.files.realm) | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tempo-config
+  labels: {{- include "payments.labels" (dict "name" "tempo") | nindent 4 }}
+data:
+  tempo.yaml: |-
+{{ include "payments.required" (dict "key" "files.tempo" "value" .Values.files.tempo) | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-config
+  labels: {{- include "payments.labels" (dict "name" "prometheus") | nindent 4 }}
+data:
+  prometheus.yml: |-
+{{ include "payments.required" (dict "key" "files.prometheus" "value" .Values.files.prometheus) | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-provisioning
+  labels: {{- include "payments.labels" (dict "name" "grafana") | nindent 4 }}
+data:
+  datasources.yaml: |-
+{{ include "payments.required" (dict "key" "files.grafanaDatasources" "value" .Values.files.grafanaDatasources) | indent 4 }}
+  dashboards.yaml: |-
+{{ include "payments.required" (dict "key" "files.grafanaDashboardsProvider" "value" .Values.files.grafanaDashboardsProvider) | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-dashboards
+  labels: {{- include "payments.labels" (dict "name" "grafana") | nindent 4 }}
+data:
+  payments-overview.json: |-
+{{ include "payments.required" (dict "key" "files.dashboard" "value" .Values.files.dashboard) | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: postgres-init
+  labels: {{- include "payments.labels" (dict "name" "postgres") | nindent 4 }}
+data:
+  init-notifications-db.sh: |-
+{{ include "payments.required" (dict "key" "files.postgresInit" "value" .Values.files.postgresInit) | indent 4 }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: rabbitmq-config
+  labels: {{- include "payments.labels" (dict "name" "rabbitmq") | nindent 4 }}
+data:
+  # conf.d de la imagen oficial: se suma a la configuración por defecto. Ver el cálculo en values.yaml.
+  20-memoria.conf: |
+    vm_memory_high_watermark.absolute = {{ .Values.rabbitmq.memoryHighWatermark }}

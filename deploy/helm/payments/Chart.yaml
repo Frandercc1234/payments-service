@@ -1,0 +1,8 @@
+apiVersion: v2
+name: payments
+description: >-
+  payments-service completo en Kubernetes: API, relay del outbox, notificaciones, PostgreSQL, RabbitMQ, Keycloak y la
+  observabilidad (Tempo, Prometheus, Grafana). Una réplica de cada cosa; pensado para kind (ver scripts/k8s-up.sh).
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

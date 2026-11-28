@@ -1,0 +1,103 @@
+# Valores del chart. Las imágenes y versiones son las mismas que en docker-compose.yml. Los recursos salen de lo medido
+# (docs/rendimiento.md): pedido = lo que usa normalmente, límite = techo de memoria. Sin límites de CPU a propósito: con
+# un límite de CPU el kernel frena el contenedor en cuanto lo pasa (throttling) y aparecen pausas de latencia.
+
+images:
+  payments: payments-service:dev          # API y relay: la misma imagen; kind load docker-image la carga en el nodo
+  notifications: notifications-service:dev
+  postgres: postgres:16-alpine
+  rabbitmq: rabbitmq:3.13-management-alpine
+  keycloak: quay.io/keycloak/keycloak:26.8.2
+  tempo: grafana/tempo:2.10.10
+  prometheus: prom/prometheus:v3.16.0
+  grafana: grafana/grafana:13.0.14
+pullPolicy: IfNotPresent
+
+# Secretos de DESARROLLO, los mismos valores por defecto que en Compose. En otro entorno van por --set o por un gestor
+# de secretos (ver "Límites" en el README).
+secrets:
+  dbPassword: payments
+  notificationsDbPassword: notifications
+  rabbitmqPassword: payments
+  webhookSecret: dev-only-secret-change-me
+  keycloakAdminPassword: admin
+  grafanaPassword: admin
+
+# El emisor de los tokens: el mismo que en Compose. kind publica el NodePort de Keycloak en localhost:8180 del host.
+keycloak:
+  hostname: http://localhost:8180
+  heap: "-Xms64m -Xmx320m"
+
+# Puertos del host (por extraPortMappings de kind) = los mismos que en Compose; aquí van los NodePort que los reciben.
+nodePorts:
+  api: 30082
+  notifications: 30081
+  keycloak: 30180
+  grafana: 30300
+  tempo: 30200
+  prometheus: 30090
+
+api:
+  # Heap fijo: con un límite mayor que 512Mi, el 75 % automático subiría el heap máximo y se comería el margen, que hace
+  # falta fuera del heap (metaspace, code cache, hilos, agente de OpenTelemetry). Ver docs/rendimiento.md (P4).
+  javaOptions: "-Xms144m -Xmx384m -XX:MetaspaceSize=160m"
+  resources:
+    requests: { cpu: 250m, memory: 512Mi }
+    limits: { memory: 640Mi }
+
+relay:
+  resources:
+    requests: { cpu: 100m, memory: 384Mi }
+    limits: { memory: 512Mi }
+
+notifications:
+  resources:
+    requests: { cpu: 100m, memory: 384Mi }
+    limits: { memory: 512Mi }
+
+postgres:
+  storage: 1Gi
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 512Mi }
+
+rabbitmq:
+  storage: 1Gi
+  # RabbitMQ deja de aceptar mensajes de los publicadores al pasar este umbral. Por defecto es el 40 % del límite (unos
+  # 205 MiB con 512); fijo en 300 MiB: ~2,5 veces lo que usa con carga (~120 MiB de memoria propia) y deja 212 MiB hasta
+  # el límite para lo que Erlang usa por encima del umbral mientras libera memoria (300/512 = 0,59; la documentación
+  # de RabbitMQ recomienda no pasar de ~0,66).
+  memoryHighWatermark: 300MiB
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 512Mi }
+
+keycloakResources:
+  requests: { cpu: 250m, memory: 640Mi }
+  limits: { memory: 768Mi }
+
+tempo:
+  resources:
+    requests: { cpu: 100m, memory: 384Mi }
+    limits: { memory: 512Mi }
+
+prometheus:
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 384Mi }
+
+grafana:
+  resources:
+    requests: { cpu: 100m, memory: 256Mi }
+    limits: { memory: 512Mi }
+
+# Archivos de configuración: se pasan con --set-file desde los mismos archivos que usa Compose (scripts/k8s-up.sh), así
+# hay una sola copia de cada uno en el repositorio. Helm no puede leer archivos fuera del directorio del chart.
+files:
+  realm: ""                       # keycloak/realm-payments.json
+  tempo: ""                       # observability/tempo/tempo.yaml
+  prometheus: ""                  # observability/prometheus/prometheus.yml
+  grafanaDatasources: ""          # observability/grafana/provisioning/datasources/datasources.yaml
+  grafanaDashboardsProvider: ""   # observability/grafana/provisioning/dashboards/dashboards.yaml
+  dashboard: ""                   # observability/grafana/dashboards/payments-overview.json
+  postgresInit: ""                # docker/postgres/init-notifications-db.sh

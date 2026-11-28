@@ -1,0 +1,15 @@
+# Clúster kind de un nodo para payments-service. Los NodePort del chart se publican en el host en los MISMOS puertos que
+# docker-compose.yml, así la prueba de humo, verify-trace.sh y check-tempo-up.sh corren sin cambios contra Kubernetes.
+# Keycloak en localhost:8180 es además el emisor de los tokens (KC_HOSTNAME).
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+name: payments
+nodes:
+  - role: control-plane
+    extraPortMappings:
+      - { containerPort: 30082, hostPort: 8082 }   # API
+      - { containerPort: 30081, hostPort: 8081 }   # notificaciones
+      - { containerPort: 30180, hostPort: 8180 }   # Keycloak
+      - { containerPort: 30300, hostPort: 3000 }   # Grafana
+      - { containerPort: 30200, hostPort: 3200 }   # Tempo
+      - { containerPort: 30090, hostPort: 9090 }   # Prometheus

@@ -1,0 +1,93 @@
+name: Kubernetes (kind + Helm)
+
+# P4: el stack completo en Kubernetes, desde cero en cada corrida: clúster kind, chart propio (deploy/helm/payments) y
+# las MISMAS pruebas que corren contra Compose. Se verifica aquí y no en la máquina de desarrollo por la RAM (ver README).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: k8s-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KIND_VERSION: v0.33.0
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+  HELM_VERSION: v4.3.2
+  HELM_SHA256: d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
+
+jobs:
+  kind:
+    name: Despliegue en kind y pruebas de punta a punta
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      # Versiones fijas, bajadas de los releases oficiales y verificadas con su checksum.
+      - name: Instalar kind y Helm
+        run: |
+          curl -fsSLo /tmp/kind "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          echo "${KIND_SHA256}  /tmp/kind" | sha256sum -c -
+          sudo install -m 0755 /tmp/kind /usr/local/bin/kind
+          curl -fsSLo /tmp/helm.tgz "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          echo "${HELM_SHA256}  /tmp/helm.tgz" | sha256sum -c -
+          tar -xzf /tmp/helm.tgz -C /tmp linux-amd64/helm
+          sudo install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm
+          kind version; helm version --short; kubectl version --client
+
+      - name: El chart pasa helm lint y se renderiza
+        run: |
+          ARGS=(--set-file files.realm=keycloak/realm-payments.json
+            --set-file files.tempo=observability/tempo/tempo.yaml
+            --set-file files.prometheus=observability/prometheus/prometheus.yml
+            --set-file files.grafanaDatasources=observability/grafana/provisioning/datasources/datasources.yaml
+            --set-file files.grafanaDashboardsProvider=observability/grafana/provisioning/dashboards/dashboards.yaml
+            --set-file files.dashboard=observability/grafana/dashboards/payments-overview.json
+            --set-file files.postgresInit=docker/postgres/init-notifications-db.sh)
+          helm lint deploy/helm/payments "${ARGS[@]}"
+          helm template payments deploy/helm/payments "${ARGS[@]}" > /tmp/payments.yaml
+          echo "$(grep -c '^kind:' /tmp/payments.yaml) recursos"
+
+      - name: Clúster desde cero, imágenes e instalación (scripts/k8s-up.sh)
+        run: ./scripts/k8s-up.sh
+
+      # El servidor de la API de Kubernetes valida cada recurso contra su esquema, sin cambiar nada.
+      - name: Los manifiestos validan contra el clúster (dry-run del servidor)
+        run: kubectl apply --dry-run=server -f /tmp/payments.yaml
+
+      - name: Memoria de cada contenedor en reposo
+        run: ./scripts/k8s-memory.sh
+
+      - name: Prueba de humo con tokens reales de Keycloak
+        run: SMOKE_PAYMENT_ID_FILE=/tmp/smoke-payment-id ./scripts/smoke-test.sh
+
+      - name: La traza del pago cruza API, relay y consumidor (Tempo)
+        run: ./scripts/verify-trace.sh "$(cat /tmp/smoke-payment-id)"
+
+      - name: Tempo sigue respondiendo (Prometheus lo lee)
+        run: ./scripts/check-tempo-up.sh
+
+      - name: Sin reinicios de ningún contenedor
+        run: |
+          kubectl get pods -o custom-columns='POD:.metadata.name,REINICIOS:.status.containerStatuses[*].restartCount'
+          restarts=$(kubectl get pods -o jsonpath='{range .items[*]}{range .status.containerStatuses[*]}{.restartCount}{"\n"}{end}{end}' | awk '{s+=$1} END {print s+0}')
+          [ "$restarts" -eq 0 ] || { echo "FALLO: $restarts reinicios"; exit 1; }
+
+      - name: Memoria de cada contenedor después de la prueba de humo
+        run: ./scripts/k8s-memory.sh
+
+      - name: Estado si algo falló
+        if: failure()
+        run: |
+          kubectl get pods -o wide || true
+          kubectl get events --sort-by=.lastTimestamp | tail -50 || true
+          for p in $(kubectl get pods -o name); do echo "---- $p"; kubectl logs "$p" --all-containers --tail 60 || true; done
+
+      - name: Borrar el clúster
+        if: always()
+        run: kind delete cluster --name payments || true

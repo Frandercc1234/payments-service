@@ -1,0 +1,64 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: keycloak
+  labels: {{- include "payments.labels" (dict "name" "keycloak") | nindent 4 }}
+spec:
+  type: NodePort
+  selector: {{- include "payments.selector" (dict "name" "keycloak") | nindent 4 }}
+  ports:
+    # Dentro del clúster keycloak:8080 (de ahí bajan las claves la API y notificaciones); desde el host localhost:8180.
+    - { name: http, port: 8080, targetPort: http, nodePort: {{ .Values.nodePorts.keycloak }} }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keycloak
+  labels: {{- include "payments.labels" (dict "name" "keycloak") | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {{- include "payments.selector" (dict "name" "keycloak") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "payments.labels" (dict "name" "keycloak") | nindent 8 }}
+      annotations:
+        checksum/realm: {{ .Values.files.realm | sha256sum }}   # un realm nuevo reinicia el pod y se vuelve a importar
+    spec:
+      containers:
+        - name: keycloak
+          image: {{ .Values.images.keycloak }}
+          imagePullPolicy: {{ .Values.pullPolicy }}
+          args: ["start-dev", "--import-realm"]
+          env:
+            - { name: KC_BOOTSTRAP_ADMIN_USERNAME, value: admin }
+            - name: KC_BOOTSTRAP_ADMIN_PASSWORD
+              valueFrom: { secretKeyRef: { name: payments-secrets, key: keycloak-admin-password } }
+            # Emisor fijo, igual que en Compose: el token dice el mismo iss se pida desde el host o desde el clúster.
+            - { name: KC_HOSTNAME, value: {{ .Values.keycloak.hostname | quote }} }
+            - { name: KC_HOSTNAME_BACKCHANNEL_DYNAMIC, value: "true" }
+            - { name: KC_HEALTH_ENABLED, value: "true" }
+            - { name: JAVA_OPTS_KC_HEAP, value: {{ .Values.keycloak.heap | quote }} }
+          ports:
+            - { name: http, containerPort: 8080 }
+            - { name: management, containerPort: 9000 }
+          # Arranque lento (importa el realm y compila): hasta 5 minutos antes de que empiece la liveness.
+          startupProbe:
+            httpGet: { path: /health/started, port: management }
+            periodSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet: { path: /health/live, port: management }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet: { path: /health/ready, port: management }
+            periodSeconds: 5
+            timeoutSeconds: 3
+          resources: {{- toYaml .Values.keycloakResources | nindent 12 }}
+          volumeMounts:
+            - { name: realm, mountPath: /opt/keycloak/data/import, readOnly: true }
+      volumes:
+        - name: realm
+          configMap: { name: keycloak-realm }

@@ -1,0 +1,127 @@
+# PostgreSQL y RabbitMQ: StatefulSet con volumen propio, para que los datos sobrevivan a un reinicio del pod.
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels: {{- include "payments.labels" (dict "name" "postgres") | nindent 4 }}
+spec:
+  selector: {{- include "payments.selector" (dict "name" "postgres") | nindent 4 }}
+  ports:
+    - { name: postgres, port: 5432, targetPort: postgres }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  labels: {{- include "payments.labels" (dict "name" "postgres") | nindent 4 }}
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels: {{- include "payments.selector" (dict "name" "postgres") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "payments.labels" (dict "name" "postgres") | nindent 8 }}
+    spec:
+      containers:
+        - name: postgres
+          image: {{ .Values.images.postgres }}
+          imagePullPolicy: {{ .Values.pullPolicy }}
+          env:
+            - { name: POSTGRES_DB, value: payments }
+            - { name: POSTGRES_USER, value: payments }
+            - name: POSTGRES_PASSWORD
+              valueFrom: { secretKeyRef: { name: payments-secrets, key: db-password } }
+            - name: NOTIFICATIONS_DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: payments-secrets, key: notifications-db-password } }
+            # Subdirectorio: PostgreSQL no inicializa sobre la raíz de un volumen que no está vacío.
+            - { name: PGDATA, value: /var/lib/postgresql/data/pgdata }
+          ports:
+            - { name: postgres, containerPort: 5432 }
+          readinessProbe:
+            exec: { command: ["pg_isready", "-U", "payments", "-d", "payments", "-q"] }
+            periodSeconds: 5
+          livenessProbe:
+            exec: { command: ["pg_isready", "-U", "payments", "-d", "payments", "-q"] }
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            failureThreshold: 6
+          resources: {{- toYaml .Values.postgres.resources | nindent 12 }}
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: init, mountPath: /docker-entrypoint-initdb.d, readOnly: true }
+      volumes:
+        - name: init
+          configMap: { name: postgres-init, defaultMode: 0555 }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources: { requests: { storage: {{ .Values.postgres.storage }} } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rabbitmq
+  labels: {{- include "payments.labels" (dict "name" "rabbitmq") | nindent 4 }}
+spec:
+  selector: {{- include "payments.selector" (dict "name" "rabbitmq") | nindent 4 }}
+  ports:
+    - { name: amqp, port: 5672, targetPort: amqp }
+    - { name: management, port: 15672, targetPort: management }
+    - { name: prometheus, port: 15692, targetPort: prometheus }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: rabbitmq
+  labels: {{- include "payments.labels" (dict "name" "rabbitmq") | nindent 4 }}
+spec:
+  serviceName: rabbitmq
+  replicas: 1
+  selector:
+    matchLabels: {{- include "payments.selector" (dict "name" "rabbitmq") | nindent 6 }}
+  template:
+    metadata:
+      labels: {{- include "payments.labels" (dict "name" "rabbitmq") | nindent 8 }}
+    spec:
+      containers:
+        - name: rabbitmq
+          image: {{ .Values.images.rabbitmq }}
+          imagePullPolicy: {{ .Values.pullPolicy }}
+          env:
+            - { name: RABBITMQ_DEFAULT_USER, value: payments }
+            - name: RABBITMQ_DEFAULT_PASS
+              valueFrom: { secretKeyRef: { name: payments-secrets, key: rabbitmq-password } }
+            # Sin busy-wait de los schedulers de Erlang, igual que en Compose (docs/rendimiento.md).
+            - { name: RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS, value: "+sbwt none +sbwtdcpu none +sbwtdio none" }
+          ports:
+            - { name: amqp, containerPort: 5672 }
+            - { name: management, containerPort: 15672 }
+            - { name: prometheus, containerPort: 15692 }
+          readinessProbe:
+            exec: { command: ["rabbitmq-diagnostics", "-q", "ping"] }
+            periodSeconds: 10
+            timeoutSeconds: 10
+          startupProbe:
+            exec: { command: ["rabbitmq-diagnostics", "-q", "ping"] }
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: 36
+          livenessProbe:
+            exec: { command: ["rabbitmq-diagnostics", "-q", "ping"] }
+            periodSeconds: 20
+            timeoutSeconds: 15
+            failureThreshold: 3
+          resources: {{- toYaml .Values.rabbitmq.resources | nindent 12 }}
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/rabbitmq }
+            - { name: config, mountPath: /etc/rabbitmq/conf.d/20-memoria.conf, subPath: 20-memoria.conf, readOnly: true }
+      volumes:
+        - name: config
+          configMap: { name: rabbitmq-config }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources: { requests: { storage: {{ .Values.rabbitmq.storage }} } }

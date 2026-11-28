@@ -49,7 +49,7 @@ y verificable de las defensas contra cada uno de esos problemas:
 | API docs | springdoc-openapi (Swagger UI) en `payments-service` |
 | Pruebas | JUnit 5, Mockito, Testcontainers (PostgreSQL y RabbitMQ reales), Awaitility |
 | **Observabilidad** | **OpenTelemetry (agente Java), Prometheus, Grafana y Tempo** |
-| Operación | Docker, Docker Compose, GitHub Actions |
+| Operación | Docker, Docker Compose, **Kubernetes con Helm (verificado en kind)**, GitHub Actions |
 
 ## Arquitectura
 
@@ -194,7 +194,7 @@ de 4 clientes en paralelo, uno de cada diez pagos sin saldo (los 422 del panel d
 
 | Contenedor | Reposo | Pico durante la prueba de humo | Límite |
 |---|---:|---:|---:|
-| api | 441 MiB | 450 MiB | 512 MiB |
+| api | 441 MiB | 450 MiB | 512 MiB (608 MiB desde P4) |
 | notifications | 382 MiB | 398 MiB | 512 MiB |
 | outbox-relay | 317 MiB | 343 MiB | 512 MiB |
 | grafana | 283 MiB | 294 MiB | 512 MiB |
@@ -230,6 +230,74 @@ Lo que cambió por lo medido: RabbitMQ sin *busy-wait* de Erlang (~61 % → ~42 
 1 minuto, 2 horas de retención y límites de ingesta, `Persistable` y dos opciones de arranque de la JVM de la API.
 
 Para medir: Actions → **Carga (k6, manual)** → Run workflow (escenario `sweep`, `constant`, `spike` o `hot`). No corre en cada push.
+
+## Kubernetes (Helm y kind)
+
+El mismo sistema, en Kubernetes: un chart propio en `deploy/helm/payments` (sin subcharts), con **una réplica de cada componente**.
+Se verifica en GitHub Actions (workflow **Kubernetes (kind + Helm)**, `.github/workflows/k8s.yml`) desde cero en cada push a `main`:
+clúster kind nuevo, imágenes construidas y cargadas en el nodo, `helm upgrade --install --wait`, y las **mismas pruebas que contra
+Compose**: la prueba de humo con tokens reales de Keycloak, la traza de punta a punta en Tempo, Tempo arriba, cero reinicios de
+cualquier contenedor y la memoria de cada uno por debajo del 90 % de su límite.
+
+```bash
+./scripts/k8s-up.sh                    # crea el clúster kind, construye y carga las imágenes e instala el chart
+kind delete cluster --name payments    # lo borra
+```
+
+Requiere `docker`, `kind`, `helm` y `kubectl`. Pide ~4,9 GB de límites de memoria: está pensado para la CI, no para la máquina de
+desarrollo (ver "Límites").
+
+| Qué | Cómo está en el chart |
+|---|---|
+| PostgreSQL, RabbitMQ | StatefulSet con su volumen (PVC). RabbitMQ con el umbral de memoria fijo en 300 MiB |
+| API, relay, notificaciones, Keycloak, Tempo, Prometheus, Grafana | Deployment |
+| Acceso desde afuera | NodePort publicados por kind en los **mismos puertos que Compose** (8082, 8081, 8180, 3000, 3200, 9090) |
+| Configuración | los mismos archivos que Compose (realm, Tempo, Prometheus, Grafana, script de la base), pasados con `--set-file` |
+| Secretos | un Secret generado por el chart con los valores de desarrollo, sobrescribibles con `--set secrets.*` |
+| Recursos | `requests` y `limits` de memoria medidos; **sin límites de CPU** (ver decisiones) |
+
+**Sondas.**
+
+| Componente | Arranque (`startupProbe`) | Liveness (reinicia) | Readiness (saca del tráfico) |
+|---|---|---|---|
+| API, notificaciones | `/actuator/health/liveness`, hasta 5 min | `/actuator/health/liveness`, 3 fallas cada 10 s | `/actuator/health/readiness` (incluye la base) |
+| Relay (sin HTTP) | existe `/tmp/relay-alive`, hasta 5 min | el latido tiene menos de 60 s, 2 fallas cada 15 s | — (no recibe tráfico) |
+| Keycloak | `/health/started` (puerto 9000), hasta 5 min | `/health/live`, 3 fallas cada 10 s | `/health/ready` |
+| Tempo | `/ready`, hasta 2 min | `/ready`, **4 fallas cada 15 s** (un minuto sin responder) | `/ready` |
+| PostgreSQL, RabbitMQ | — / `rabbitmq-diagnostics ping`, hasta 3 min | `pg_isready` / `rabbitmq-diagnostics ping` | ídem |
+
+La sonda de arranque evita que una JVM que todavía está arrancando (más lenta en un nodo donde arranca todo a la vez) falle la
+liveness y entre en un bucle de reinicios. La liveness de Tempo cubre el problema conocido de P2: si deja de responder, se reinicia
+(se pierden las trazas en memoria, no los pagos); con cuatro fallas seguidas, una consulta lenta suelta no lo reinicia. El relay no
+tiene servidor HTTP: toca un archivo antes de cada lote (`OutboxRelayRunner`) y la liveness mira su antigüedad, así detecta un ciclo de
+publicación colgado y no solo un proceso muerto.
+
+**Orden de arranque.** Kubernetes no tiene `depends_on`: todo arranca a la vez. Se resuelve así:
+
+- **Lo que tiene que existir antes, se espera con un initContainer.** La API y notificaciones esperan a PostgreSQL (`pg_isready`),
+  porque Flyway corre al arrancar y, sin base, Spring termina con error y Kubernetes reintentaría con esperas cada vez más largas. El
+  relay espera a que la API esté lista, porque el esquema lo crea la API.
+- **Lo demás tolera arrancar sin la dependencia.** Spring AMQP se conecta a RabbitMQ con reintentos, la API y notificaciones bajan las
+  claves de Keycloak con el primer token que validan, y si la base deja de responder la readiness saca al pod del Service sin reiniciarlo.
+- **`scripts/k8s-up.sh` espera con `helm --wait --timeout 10m`.** Si algo no queda listo, muestra el estado de los pods, los últimos
+  eventos del clúster y los logs (también los del arranque anterior) de cada pod que no está listo, y termina con error.
+
+**Memoria de cada contenedor en kind** (kubelet, `scripts/k8s-memory.sh`; después de la prueba de humo):
+
+| Contenedor | Memoria propia | Límite |
+|---|---:|---:|
+| api | 401 MiB | 608 MiB |
+| keycloak | 477 MiB | 768 MiB |
+| notifications | 347 MiB | 512 MiB |
+| outbox-relay | 315 MiB | 512 MiB |
+| grafana | 145 MiB | 512 MiB |
+| rabbitmq | 74 MiB | 512 MiB |
+| postgres | 47 MiB | 512 MiB |
+| tempo | 37 MiB | 512 MiB |
+| prometheus | 30 MiB | 384 MiB |
+
+El límite de la API (608 MiB) sale de lo medido: 506 MiB de memoria propia en la cuenta caliente con OAuth2, más un 20 % (ver
+`docs/rendimiento.md`). Compose usa el mismo límite.
 
 ## Cómo correrlo
 
@@ -304,11 +372,11 @@ Los secretos de desarrollo vienen de `.env.example` (copiarlo a `.env` para camb
 ### Pruebas
 
 ```bash
-cd payments-service && ./mvnw verify        # 107 pruebas (PostgreSQL y RabbitMQ reales con Testcontainers; requiere Docker)
+cd payments-service && ./mvnw verify        # 109 pruebas (PostgreSQL y RabbitMQ reales con Testcontainers; requiere Docker)
 cd notifications-service && ./mvnw verify   # 15 pruebas (PostgreSQL y RabbitMQ reales)
 ```
 
-**Total: 122 pruebas** (107 de payments-service y 15 de notifications-service).
+**Total: 124 pruebas** (109 de payments-service y 15 de notifications-service).
 
 | Tipo | Qué cubre |
 |---|---|
@@ -449,7 +517,7 @@ Cada decisión incluye la alternativa que se descartó y por qué.
 
 20. **Serial GC con `-Xms144m -XX:MetaspaceSize=160m` en la API.**
     *Descartado:* forzar G1. Evitaría los Full GC con carga, pero usa memoria fuera del heap y con el agente a la API le quedan 22–30 MiB libres.
-    Las dos opciones solo mejoran el arranque, no la latencia con carga.
+    Las dos opciones solo mejoran el arranque, no la latencia con carga. En P4 se agregó `-Xmx384m` (ver la decisión 27).
 
 21. **OAuth2 con JWT y client credentials: el backend del comercio pide un token a Keycloak y lo manda en cada pedido.**
     *Descartado:* una API key por comercio (no vence sola, no lleva roles ni audiencia y habría que guardar y rotar las claves en la
@@ -465,12 +533,31 @@ Cada decisión incluye la alternativa que se descartó y por qué.
 23. **Emisor fijo (`KC_HOSTNAME=http://localhost:8180`) y claves por la red interna (`keycloak:8080`).**
     *Descartado:* el descubrimiento con `issuer-uri`, que exige que la API resuelva el mismo nombre que usa el cliente. Con Docker, el
     host ve `localhost:8180` y los contenedores ven `keycloak:8080`; si el emisor dependiera de quién pide el token, el `iss` no
-    coincidiría y la API lo rechazaría.
+    coincidiría y la API lo rechazaría. En Kubernetes es igual: kind publica Keycloak en `localhost:8180` y los pods usan `keycloak:8080`.
 
 24. **Las pruebas firman sus propios JWT y sirven la clave pública como JWKS desde un servidor HTTP del JDK.**
     *Descartado:* Keycloak con Testcontainers dentro de `mvn verify` (una dependencia más y cerca de un minuto por corrida, sin probar
     nada que la prueba de humo con el Keycloak real no pruebe) y desactivar la seguridad en las pruebas (no probaría la configuración
     real). La API valida esos tokens con el mismo camino que en producción: `jwk-set-uri`, emisor, audiencia y roles.
+
+25. **Un chart de Helm propio, sin subcharts, verificado en kind en la CI.**
+    *Descartado:* los charts de terceros para PostgreSQL, RabbitMQ o Keycloak (Bitnami y similares): suman dependencias con sus propios
+    valores por defecto y, en 2025, Bitnami cambió la distribución y la licencia de sus imágenes. Y un clúster en la nube, que cuesta
+    dinero; kind se crea y se borra gratis en cada corrida. Las imágenes se cargan en el nodo con `kind load docker-image`, sin publicar
+    nada en un registro.
+
+26. **Sin límites de CPU; límites de memoria medidos.**
+    *Descartado:* límites de CPU. Pasar el límite de CPU no mata el proceso: el kernel lo frena por el resto del período (*throttling*), y
+    eso aparece como pausas de latencia justo cuando hay carga. Con `requests` el scheduler reserva lo necesario y el pod puede usar CPU
+    ociosa. La memoria sí tiene límite, porque no se puede devolver.
+
+27. **API con límite de 608 MiB y `-Xmx384m` fijo.** 506 MiB de memoria propia en la cuenta caliente con OAuth2, más un 20 %.
+    *Descartado:* subir solo el límite. La JVM calcula el heap máximo como el 75 % del límite, así que el margen nuevo se lo comería el
+    heap, cuando lo que crece es la memoria de fuera del heap (metaspace, code cache, hilos y el agente de OpenTelemetry).
+
+28. **NodePort en los mismos puertos que Compose, no un Ingress.**
+    *Descartado:* ingress-nginx: otro componente y más memoria para algo que en kind resuelven los NodePort. Con los mismos puertos, la
+    prueba de humo y los scripts corren sin cambios, y el emisor de los tokens sigue siendo `localhost:8180`.
 
 ## Límites
 
@@ -529,6 +616,10 @@ Esto es un **proyecto de portafolio**, no un sistema listo para producción. Sin
   la CPU y el agente (ver `docs/rendimiento.md`).
 - **Las cifras de rendimiento son de runners compartidos** con k6 en la misma máquina que el sistema, y el procesador cambia de corrida a
   corrida: sirven para comparar entre sí, no como capacidad de producción.
+- **Kubernetes verificado solo en kind, en la CI.** Un nodo, una réplica de cada componente (sin alta disponibilidad ni
+  `PodDisruptionBudget`), almacenamiento local del nodo y sin Ingress ni TLS. Prueba que los manifiestos, las sondas y el arranque
+  funcionan, no cómo se comporta en un clúster real con varios nodos. Los secretos son un Secret del chart con valores de desarrollo,
+  sin un gestor de secretos (Vault, External Secrets).
 - **Configuración de desarrollo:** `docker-compose.yml` expone PostgreSQL y RabbitMQ con contraseñas por defecto, el secreto del webhook y los de los clientes de Keycloak tienen valores de desarrollo (en `keycloak/realm-payments.json`),
   Grafana deja entrar sin login como Viewer y `/actuator/prometheus` no pide credenciales. No usar así fuera de una máquina local.
 - **Versión de Spring Boot:** el proyecto usa Spring Boot **3.5.16**, la última línea 3.x, tal como se pidió. Spring Initializr ya solo ofrece la línea 4.x, así que migrar es el siguiente paso natural.
@@ -537,11 +628,17 @@ Esto es un **proyecto de portafolio**, no un sistema listo para producción. Sin
 ## Estructura
 
 ```
-docker-compose.yml                 orquesta todo: PostgreSQL, RabbitMQ, API, relay y notificaciones
+docker-compose.yml                 orquesta todo: PostgreSQL, RabbitMQ, Keycloak, API, relay, notificaciones y observabilidad
 .env.example                       valores de desarrollo
 docker/postgres/                   script que crea la base "notifications" (una base por servicio)
-scripts/smoke-test.sh              prueba de punta a punta (también corre en CI)
+keycloak/realm-payments.json       realm de Keycloak: roles, clientes (client credentials) y mappers de audiencia y roles
+deploy/helm/payments/              chart de Helm propio (una réplica de cada componente)
+deploy/kind/cluster.yaml           clúster kind de un nodo con los NodePort en los puertos de Compose
+scripts/smoke-test.sh              prueba de punta a punta con tokens reales (también corre en CI, contra Compose y Kubernetes)
 scripts/verify-trace.sh            comprueba en Tempo que la traza del pago cruza API, relay y consumidor (CI)
+scripts/k8s-up.sh                  clúster kind desde cero, imágenes, helm --wait; si falla, eventos y logs
+scripts/load-test.sh, load/        pruebas de carga con k6 (ver docs/rendimiento.md)
+.github/workflows/                 ci.yml (pruebas, Compose, umbral de carga), k8s.yml (kind + Helm), carga.yml (manual)
 observability/                     Prometheus, Tempo y Grafana (fuentes de datos y dashboard versionado en JSON)
 docs/guia-de-estudio.md            guía para entender y explicar cada pieza (con comparación con NestJS)
 payments-service/                  proyecto Maven independiente (Dockerfile y mvnw propios)
@@ -552,6 +649,7 @@ payments-service/                  proyecto Maven independiente (Dockerfile y mv
     web/          controllers, DTOs, WebhookRequestReader y ApiExceptionHandler (ProblemDetail)
     config/       propiedades del webhook y del outbox, OpenAPI, exchange de RabbitMQ
     observability/ OutboxTracing (la traza cruza el outbox), OutboxMetrics (gauges del outbox)
+    security/     SecurityConfig (rol por ruta, servidor de recursos OAuth2) y ProblemSecurityHandlers (401/403)
   src/main/resources/db/migration/   migraciones Flyway (V1 esquema, V2 outbox, V3 traceparent del outbox)
   src/test/java/…                    pruebas unitarias y de integración (Testcontainers)
 notifications-service/             segundo proyecto Maven, independiente

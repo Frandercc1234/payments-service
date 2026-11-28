@@ -647,6 +647,69 @@ Para métricas, `prom-client` con un endpoint `/metrics` cumple el papel de Micr
    caché de claves: cada 5 minutos un pedido vuelve a bajar el JWKS. Se midió con 8 minutos de carga antes y después (ver
    `docs/rendimiento.md`).
 
+## 17. Kubernetes con Helm y kind
+
+**Lo nuevo, explicado desde cero.**
+- **Kubernetes** corre contenedores en un grupo de máquinas (*nodos*) y los mantiene en el estado que se le describe en YAML: "quiero
+  una réplica de la API con esta imagen y estos límites". Si un contenedor muere o deja de responder, lo reemplaza.
+- **Pod**: uno o más contenedores que comparten red; es lo que Kubernetes programa en un nodo. **Deployment**: mantiene N pods
+  iguales y los reemplaza al cambiar la imagen o la configuración. **StatefulSet**: como un Deployment, pero con nombre estable
+  (`postgres-0`) y un volumen propio por pod: para bases de datos y brokers. **Service**: un nombre DNS estable (`api`, `postgres`)
+  que reparte el tráfico entre los pods listos. **NodePort**: un Service que además abre un puerto en el nodo.
+- **ConfigMap y Secret**: configuración y secretos que se montan como archivos o variables de entorno.
+- **Sondas (probes)**: *startup* dice cuándo terminó de arrancar (hasta entonces las otras no corren); *liveness* dice si sigue vivo
+  (si falla, Kubernetes reinicia el contenedor); *readiness* dice si puede atender tráfico (si falla, el Service no le manda pedidos,
+  pero no lo reinicia).
+- **requests y limits**: `requests` es lo que se le reserva al pod para decidir en qué nodo cabe; `limits` es el techo. Si la memoria
+  pasa el límite, el kernel mata el proceso (OOMKilled). Con la CPU, pasar el límite no mata: frena (*throttling*).
+- **initContainer**: un contenedor que corre hasta terminar antes de los contenedores del pod. Sirve para esperar a una dependencia.
+- **Helm** es un empaquetador: un *chart* es un conjunto de plantillas de YAML con valores (`values.yaml`). `helm upgrade --install`
+  instala o actualiza todo junto, y `--wait` espera a que esté listo.
+- **kind** (Kubernetes in Docker) levanta un clúster entero dentro de un contenedor de Docker. Sirve para probar en la CI.
+
+**Qué hace en este proyecto.**
+- `deploy/helm/payments`: un chart propio, sin subcharts, con una réplica de cada componente. PostgreSQL y RabbitMQ como StatefulSet;
+  el resto como Deployment. La configuración (realm, Tempo, Prometheus, Grafana, el script de la base) sale de los mismos archivos que
+  usa Compose, pasados con `--set-file`.
+- `deploy/kind/cluster.yaml`: un nodo, con los NodePort publicados en los mismos puertos que Compose (8082, 8081, 8180...). Así la
+  prueba de humo, `verify-trace.sh` y `check-tempo-up.sh` corren sin cambios, y el emisor del token sigue siendo `localhost:8180`.
+- `scripts/k8s-up.sh`: crea el clúster, construye y carga las imágenes (`kind load docker-image`, sin registro), instala el chart y, si
+  algo no queda listo en 10 minutos, muestra eventos y logs. `scripts/k8s-memory.sh`: la memoria de cada contenedor según el kubelet.
+- `.github/workflows/k8s.yml`: todo eso desde cero en cada push a `main`, más cero reinicios y la memoria de cada contenedor.
+
+**Comparación con NestJS.** No cambia por el lenguaje: un servicio NestJS en Kubernetes usa los mismos objetos. Lo que cambia es el
+proceso: la JVM tarda más en arrancar y pide más memoria fuera del heap, por eso la sonda de arranque y el `-Xmx` fijo.
+
+**Preguntas de entrevista.**
+1. *¿Qué diferencia hay entre liveness y readiness, y por qué la base va solo en readiness?*
+   Liveness reinicia; readiness solo saca del tráfico. Si la base se cae, reiniciar la API no la arregla y la haría entrar en un bucle
+   de reinicios; sacarla del Service hasta que la base vuelva sí tiene sentido.
+2. *¿Para qué sirve la sonda de arranque?*
+   Una JVM con Spring tarda decenas de segundos en arrancar, más en un nodo donde arranca todo a la vez. Sin sonda de arranque, la
+   liveness empieza antes de tiempo, falla y Kubernetes reinicia la API en bucle. La de arranque da hasta 5 minutos y después deja
+   paso a la liveness.
+3. *¿Cómo resolviste el orden de arranque si Kubernetes no tiene `depends_on`?*
+   Lo que sí tiene que existir antes, se espera con un initContainer: PostgreSQL para la API y notificaciones (Flyway corre al
+   arrancar) y la API para el relay (el esquema lo crea la API). Lo demás tolera arrancar sin la dependencia: RabbitMQ se conecta con
+   reintentos, las claves de Keycloak se bajan con el primer token y la readiness saca al pod del tráfico mientras la base no responde.
+4. *¿Cómo sondeás un proceso sin servidor HTTP, como el relay?*
+   El relay toca un archivo antes de cada lote y la liveness comprueba que no tenga más de 60 s. Así detecta un ciclo colgado, no solo
+   un proceso muerto (de eso ya se entera Kubernetes solo).
+5. *¿Por qué no pusiste límites de CPU?*
+   Porque pasar el límite de CPU no mata el proceso: el kernel lo frena por el resto del período, y eso se ve como pausas de latencia.
+   Con `requests` el scheduler reserva lo necesario y el pod puede usar CPU ociosa del nodo. La memoria sí tiene límite, porque es la
+   que no se puede devolver.
+6. *¿Cómo elegiste el límite de memoria de la API?*
+   Con un dato: la memoria propia máxima medida en la cuenta caliente con OAuth2 (506 MiB) más un 20 %, 608 MiB. Y fijé `-Xmx384m`:
+   si no, la JVM calcula el heap como el 75 % del límite y el margen nuevo se lo come el heap, cuando lo que crece es la memoria de
+   fuera del heap (metaspace, code cache, hilos, el agente).
+7. *¿Qué te pasó con las variables `RABBITMQ_PORT`?*
+   Kubernetes inyecta por defecto una variable por cada Service (`RABBITMQ_PORT=tcp://10.96.x.x:5672`), y Spring la leyó como el puerto
+   del broker: la API no arrancaba. Se apaga con `enableServiceLinks: false`; los servicios se encuentran por DNS.
+8. *¿Por qué kind en la CI y no un clúster en la nube?*
+   Porque no cuesta nada y se crea y se borra en cada corrida. No es un clúster real (un nodo, sin red ni almacenamiento de verdad),
+   así que prueba los manifiestos y el arranque, no la alta disponibilidad.
+
 ---
 
 ## Piezas complementarias

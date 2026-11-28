@@ -371,3 +371,36 @@ corrida de carga. **En total, la memoria propia de Keycloak estuvo entre 459 y 5
 Con `JAVA_OPTS_KC_HEAP="-Xms64m -Xmx320m"`: por defecto Keycloak toma el 70 % del límite del contenedor para el heap. La CI falla si la
 memoria propia de Keycloak pasa de 650 MiB. Durante la carga Keycloak casi no trabaja: solo emite un token por cliente virtual cada
 4 minutos y entrega las claves dos veces.
+
+## Memoria de la API para Kubernetes (P4)
+
+Antes de fijar los límites del chart: la cuenta caliente con OAuth2, 30 clientes durante 5 minutos, en Compose con el límite de entonces
+(512 MiB). Runner AMD EPYC 9V74.
+
+| | Valor |
+|---|---:|
+| Pagos (30 clientes, una sola cuenta) | 298 pagos/s, p95 209 ms, 0 errores de 89.462; saldo exacto |
+| **Memoria propia máxima de la API** | **506 MiB** (total 510 MiB, límite 512) |
+| Heap reservado (máximo) / metaspace / code cache | 164 / 134 / 71 MiB |
+| OOM | ninguno |
+
+A 6 MiB del límite: la estimación (482–490 MiB de P2 más los ~23 MiB de Spring Security) era de 505 a 513. Límite nuevo, en el chart y en
+Compose: **506 × 1,2 = 607 → 608 MiB**, con `-Xmx384m` fijo para que el margen quede fuera del heap. En este runner la cuenta caliente
+hizo 298 pagos/s, menos que los ~535 del Xeon de P2: es la memoria más alta medida, pero no con el ritmo más alto.
+
+En kind, con esos límites, después de la prueba de humo (kubelet):
+
+| Contenedor | Memoria propia | Límite | Uso |
+|---|---:|---:|---:|
+| api | 401 MiB | 608 MiB | 65 % |
+| keycloak | 477 MiB | 768 MiB | 62 % |
+| notifications | 347 MiB | 512 MiB | 67 % |
+| outbox-relay | 315 MiB | 512 MiB | 61 % |
+| grafana | 145 MiB | 512 MiB | 28 % |
+| rabbitmq | 74 MiB | 512 MiB | 14 % |
+| postgres | 47 MiB | 512 MiB | 9 % |
+| tempo | 37 MiB | 512 MiB | 7 % |
+| prometheus | 30 MiB | 384 MiB | 7 % |
+
+El workflow `k8s.yml` falla si la memoria propia de un contenedor pasa del 90 % de su límite. Sin carga en kind: la carga sigue
+midiéndose en Compose (`carga.yml`).

@@ -205,8 +205,8 @@ de 4 clientes en paralelo, uno de cada diez pagos sin saldo (los 422 del panel d
 | **Total** | **1.871 MiB** | **1.984 MiB** | |
 
 **Keycloak (P3)** suma un contenedor de 768 MiB de límite con el heap acotado (`-Xms64m -Xmx320m`). Medido en el runner de la CI
-con el cgroup del contenedor: **481 MiB de memoria propia en reposo y 499 MiB después de la prueba de humo y del umbral de carga**
-(más ~170 MiB de caché de archivos, que el kernel libera). Con Keycloak el stack usa unos 2,4 GB y la suma de límites ronda 2,9 GB.
+con el cgroup del contenedor: **entre 459 y 516 MiB de memoria propia** (459–481 en reposo, 481–499 después de la prueba de humo y del
+umbral de carga, 516 como máximo en 8 minutos a 100 pagos/s), más ~170 MiB de caché de archivos, que el kernel libera. Con Keycloak el stack usa unos 2,4 GB y la suma de límites ronda 2,9 GB.
 
 Las JVM ocupan casi todo su límite porque el heap se dimensiona al 75 % del contenedor y la JVM no lo devuelve; no es una fuga.
 Grafana empezó con 384 MiB y no alcanzó: al dibujar el dashboard con tráfico tardaba minutos en responder (el kernel lo frenó contra su límite

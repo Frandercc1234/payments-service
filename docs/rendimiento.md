@@ -74,6 +74,21 @@ Por qué esos números y no unos más estrictos:
   la latencia, no variaciones de pocos milisegundos.
 - **0 % de errores** sí es estricto: a esta carga cualquier error es un bug, no ruido.
 
+**Calentamiento de 90 s (después de P3).** Con 30 s de calentamiento, la CI de 189cbfc pasó con una p95 de 35,5 ms (p99 302 ms), cerca
+del umbral. Es la misma ráfaga que se ve en la medición de 8 minutos de P3: al pasar de 5 a 25 pagos/s el JIT todavía no compiló con
+esa carga el camino nuevo de Spring Security (filtros, decodificación del JWT, verificación de la firma), y en un tramo medido de solo
+60 s esos segundos pesan mucho en la p95. El calentamiento ya mandaba pagos con token; lo que faltaba era tiempo. Con 90 s, igual que
+en el workflow de carga, tres corridas del mismo job (commit 4dfb1f3):
+
+| Corrida | p50 (ms) | p95 (ms) | p99 (ms) | Errores |
+|---|---:|---:|---:|---:|
+| 1 | 6,0 | 13,5 | 87,6 | 0 de 1.501 |
+| 2 | 7,1 | 11,5 | 19,3 | 0 de 1.501 |
+| 3 | 5,9 | 8,8 | 14,3 | 0 de 1.501 |
+
+La p95 vuelve a 9–14 ms, lejos de los 50 ms. La p99 de la primera corrida (88 ms) muestra que todavía puede caer alguna ráfaga en el
+tramo medido; el umbral es sobre la p95 justamente para no fallar por eso.
+
 ## Hallazgos
 
 ### RabbitMQ gastaba CPU en vacío (busy-wait de Erlang)
@@ -344,12 +359,13 @@ Una corrida de cada lado.
 
 ### Keycloak
 
-Medido en la CI con el cgroup del contenedor (`scripts/container-memory.sh`), y en la corrida de carga:
+Medido con el cgroup del contenedor (`scripts/container-memory.sh`) en dos corridas de la CI (commits 80b05d3 y 189cbfc) y en la
+corrida de carga. **En total, la memoria propia de Keycloak estuvo entre 459 y 516 MiB:**
 
 | Momento | Memoria propia (`anon`) | Caché de archivos | Total | Límite |
 |---|---:|---:|---:|---:|
-| En reposo, recién importado el realm (CI) | 481 MiB | 170 MiB | 662 MiB | 768 MiB |
-| Después de la prueba de humo y del umbral de carga (CI) | 499 MiB | 170 MiB | 681 MiB | 768 MiB |
+| En reposo, recién importado el realm (CI 80b05d3 / 189cbfc) | 481 / 459 MiB | 170 MiB | 662 / 641 MiB | 768 MiB |
+| Después de la prueba de humo y del umbral de carga (CI 80b05d3 / 189cbfc) | 499 / 481 MiB | 170 MiB | 681 / 663 MiB | 768 MiB |
 | Máximo en 8 minutos a 100 pagos/s, 210 tokens emitidos | 516 MiB | 171 MiB | 697 MiB | 768 MiB |
 
 Con `JAVA_OPTS_KC_HEAP="-Xms64m -Xmx320m"`: por defecto Keycloak toma el 70 % del límite del contenedor para el heap. La CI falla si la

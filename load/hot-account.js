@@ -6,7 +6,7 @@
 import http from 'k6/http';
 import { check } from 'k6';
 import { Counter } from 'k6/metrics';
-import { API, HOT_ACCOUNT, accountId, pay, stageTable, stageMetricThresholds, RUN_ID } from './lib.js';
+import { API, HOT_ACCOUNT, accountId, bearer, pay, stageTable, stageMetricThresholds, RUN_ID } from './lib.js';
 
 const VUS = (__ENV.VUS || '1,10,30').split(',').map(Number);
 const SECONDS = Number(__ENV.STEP_SECONDS || 45);
@@ -33,7 +33,7 @@ export const options = {
 };
 
 export function setup() {
-  return { initialBalance: http.get(`${API}/accounts/${HOT_ACCOUNT}`).json('balance') };
+  return { initialBalance: http.get(`${API}/accounts/${HOT_ACCOUNT}`, { headers: { Authorization: bearer() } }).json('balance') };
 }
 
 export function warmup() {
@@ -47,7 +47,7 @@ export function hotPayment() {
 
 export function teardown(data) {
   // Los pagos del calentamiento salen de otras cuentas: la 999 solo la tocan los escenarios calientes.
-  const finalBalance = http.get(`${API}/accounts/${HOT_ACCOUNT}`).json('balance');
+  const finalBalance = http.get(`${API}/accounts/${HOT_ACCOUNT}`, { headers: { Authorization: bearer() } }).json('balance');
   // El contador no es legible desde teardown; la invariante se valida contra el ledger en scripts/load-test.sh.
   check({ initial: data.initialBalance, final: finalBalance },
     { 'el saldo no aumentó': (v) => v.final <= v.initial }, { invariante: 'saldo' });

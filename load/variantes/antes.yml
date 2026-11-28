@@ -1,13 +1,14 @@
-# Variante: la API, el relay y notificaciones construidos del código de antes del arreglo de Persistable (commit 7beac1a,
-# que solo agrega las pruebas). El workflow de carga deja ese código en $ANTES_DIR. Imágenes con otro nombre para no
-# pisar las actuales.
+# Variante: la API, el relay y notificaciones construidos del código de un commit anterior (input "antes" del workflow
+# de carga), para medir el antes y el después de un cambio en el mismo runner. Se usó con 7beac1a (antes de Persistable)
+# y con 355b9b2 (antes de OAuth2). El workflow deja ese código en $ANTES_DIR. La configuración (Compose, Keycloak, Tempo)
+# es la actual; solo cambia el código de los servicios. Imágenes con otro nombre para no pisar las actuales.
 services:
   api:
-    image: payments-service:antes-persistable
+    image: payments-service:antes
     build: ${ANTES_DIR:?la variante necesita ANTES_DIR}/payments-service
   outbox-relay:
-    image: payments-service:antes-persistable
+    image: payments-service:antes
     build: ${ANTES_DIR:?la variante necesita ANTES_DIR}/payments-service
   notifications:
-    image: notifications-service:antes-persistable
+    image: notifications-service:antes
     build: ${ANTES_DIR:?la variante necesita ANTES_DIR}/notifications-service

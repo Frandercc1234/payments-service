@@ -137,7 +137,7 @@ if [ "$HOST_KIND" = linux ] && [ -d /sys/fs/cgroup ]; then
   ( declare -A path
     while true; do
       now=$(date +%s.%N)
-      for c in api outbox-relay notifications postgres rabbitmq tempo prometheus carga-k6; do
+      for c in api outbox-relay notifications postgres rabbitmq tempo prometheus keycloak carga-k6; do
         if [ -z "${path[$c]:-}" ]; then
           name="payments-service-$c-1"; [ "$c" = carga-k6 ] && name=carga-k6
           id=$(docker inspect -f '{{.Id}}' "$name" 2>/dev/null || true)
@@ -320,7 +320,7 @@ WINDOW=$((END - MEASURED_FROM))
   echo
   echo "## OOM y reinicios"
   echo
-  for c in api outbox-relay notifications postgres rabbitmq prometheus tempo; do
+  for c in api outbox-relay notifications postgres rabbitmq prometheus tempo keycloak; do
     docker inspect "payments-service-$c-1" --format "- $c: OOMKilled={{.State.OOMKilled}}, reinicios={{.RestartCount}}, estado={{.State.Status}}"
   done
   if [ -s "$OUT/$RUN_ID-oom.txt" ]; then echo; echo "Eventos OOM durante la corrida:"; sed 's/^/- /' "$OUT/$RUN_ID-oom.txt"; else echo "- Eventos OOM durante la corrida: ninguno"; fi

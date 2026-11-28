@@ -41,15 +41,19 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Construir imágenes y levantar todo el stack (servicios, PostgreSQL, RabbitMQ, Prometheus, Grafana, Tempo)
+      - name: Construir imágenes y levantar todo el stack (servicios, PostgreSQL, RabbitMQ, Keycloak, Prometheus, Grafana, Tempo)
         run: docker compose up -d --build --wait --wait-timeout 420
+
+      # Keycloak en reposo, recién arrancado e importado el realm (P3: falla si su memoria propia pasa de 650 MiB).
+      - name: Memoria de Keycloak en reposo
+        run: ./scripts/container-memory.sh --max-anon-mib 650 keycloak keycloak api notifications
 
       - name: Comprobar /actuator/health de los dos servicios
         run: |
           curl --fail --silent --show-error http://localhost:8082/actuator/health
           curl --fail --silent --show-error http://localhost:8081/actuator/health
 
-      - name: Prueba de humo de punta a punta (pago, outbox, RabbitMQ, notificación)
+      - name: Prueba de humo de punta a punta con tokens reales de Keycloak (pago, outbox, RabbitMQ, notificación, 401 y 403)
         run: SMOKE_PAYMENT_ID_FILE=/tmp/smoke-payment-id ./scripts/smoke-test.sh
 
       - name: La traza del pago cruza API, relay y consumidor (Tempo)
@@ -76,6 +80,9 @@ jobs:
           WARMUP_SECONDS: "30"
           THRESHOLD_P95_MS: "50"
         run: ./scripts/load-test.sh constant ci
+
+      - name: Memoria de Keycloak después de la prueba de humo y del umbral de carga
+        run: ./scripts/container-memory.sh --max-anon-mib 650 keycloak keycloak api notifications
 
       - name: Logs si algo falló
         if: failure()

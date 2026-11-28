@@ -24,6 +24,9 @@ on:
       segundos:
         description: "sweep: duración de cada escalón; constant: duración del tramo medido (segundos)"
         default: "120"
+      antes:
+        description: "Variante antes: commit completo (40 caracteres) del código con el que comparar"
+        default: "355b9b2303df620c0f910819f51b905b3105eb6f"
       usuarios:
         description: "hot: clientes concurrentes de cada escalón, separados por coma"
         default: "1,10,30"
@@ -74,13 +77,12 @@ jobs:
       - name: Construir imágenes y levantar el stack
         run: docker compose up -d --build --wait --wait-timeout 420
 
-      # La variante antes-persistable construye la API y notificaciones del commit anterior al arreglo de Persistable
-      # (7beac1a), para medir el antes y el después en el mismo runner. Las opciones de JVM salen de Compose, así que
-      # las dos versiones corren con las mismas.
-      - name: Código de antes del arreglo (si alguna variante lo usa)
-        if: contains(inputs.pares, 'antes-persistable') || contains(inputs.variantes, 'antes-persistable')
+      # La variante "antes" construye la API y notificaciones de otro commit (input "antes") para medir el antes y el
+      # después de un cambio en el mismo runner. Las opciones de JVM y el resto del stack salen de Compose actual.
+      - name: Código de antes del cambio (si alguna variante lo usa)
+        if: contains(inputs.pares, ':antes') || contains(inputs.variantes, 'antes')
         run: |
-          git fetch -q --depth=1 origin 7beac1a0360da003d37ecd3bb60161798f824fb6
+          git fetch -q --depth=1 origin "${{ inputs.antes }}"
           git worktree add "$RUNNER_TEMP/antes" FETCH_HEAD
           echo "ANTES_DIR=$RUNNER_TEMP/antes" >> "$GITHUB_ENV"
 

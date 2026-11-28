@@ -1,5 +1,5 @@
 # Límites de memoria: la máquina de desarrollo tiene 7,4 GB y Docker Desktop recibe la mitad. Cada JVM tiene
-# 512 MB (heap = 75 % de eso); el total del stack queda por debajo de 3 GB (medido: ver README).
+# 512 MB (heap = 75 % de eso). Con Keycloak (P3) el stack usa unos 2,4 GB y la suma de límites ronda 2,9 GB (ver README).
 x-otel: &otel
   # El agente Java exporta las trazas por OTLP/HTTP directo a Tempo. Métricas y logs no van por OTLP:
   # las métricas las lee Prometheus de /actuator/prometheus y los logs quedan en la salida estándar.
@@ -67,6 +67,9 @@ services:
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-dev-only-secret-change-me}
       <<: *otel
       OTEL_SERVICE_NAME: payments-api
+      # OAuth2 (P3): claves de Keycloak por la red interna; el emisor de los tokens es fijo (KC_HOSTNAME de keycloak).
+      JWT_JWK_SET_URI: http://keycloak:8080/realms/payments/protocol/openid-connect/certs
+      JWT_ISSUER: http://localhost:8180/realms/payments
       # Memoria (P2, docs/rendimiento.md): Serial GC (la JVM lo elige sola con 512 MiB). El umbral de metaspace por encima
       # de los ~129 MiB que usa con el agente y el heap inicial igual al que ya reserva con carga evitan los Full GC del
       # arranque. No mejora la latencia con carga. load/compose.carga.yml repite estas opciones (la variable se reemplaza).
@@ -125,6 +128,9 @@ services:
       RABBITMQ_PASSWORD: ${RABBITMQ_PASSWORD:-payments}
       <<: *otel
       OTEL_SERVICE_NAME: notifications-service
+      # OAuth2 (P3): claves de Keycloak por la red interna; el emisor de los tokens es fijo (KC_HOSTNAME de keycloak).
+      JWT_JWK_SET_URI: http://keycloak:8080/realms/payments/protocol/openid-connect/certs
+      JWT_ISSUER: http://localhost:8180/realms/payments
     ports:
       - "8081:8080"
     mem_limit: 512m
@@ -134,6 +140,36 @@ services:
       timeout: 3s
       retries: 20
       start_period: 20s
+
+  # ---- Identidad ----
+  # Keycloak emite los tokens (client credentials) que la API y el servicio de notificaciones validan. Modo desarrollo
+  # (start-dev): base embebida y el realm importado del repositorio en cada arranque; no guarda estado (ver "Límites").
+  # La API no depende de Keycloak para arrancar: baja las claves con el primer token que valida.
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.2
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      # Emisor fijo: el token dice iss=http://localhost:8180/realms/payments se pida desde el host (localhost:8180) o
+      # desde la red de Docker (keycloak:8080). Sin esto el "iss" cambia según quién lo pide y la API lo rechaza.
+      KC_HOSTNAME: http://localhost:8180
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HEALTH_ENABLED: "true"         # /health/ready en el puerto de gestión (9000), para el healthcheck
+      # Heap acotado: por defecto Keycloak toma el 70 % del límite del contenedor. Medido en P3 (docs/rendimiento.md).
+      JAVA_OPTS_KC_HEAP: "-Xms64m -Xmx320m"
+    volumes:
+      - ./keycloak/realm-payments.json:/opt/keycloak/data/import/realm-payments.json:ro
+    ports:
+      - "8180:8080"      # en el host 8180 (el 8080 suele estar ocupado); dentro de la red, keycloak:8080
+    mem_limit: 768m
+    healthcheck:
+      # La imagen no trae curl ni wget: se pregunta por HTTP con el /dev/tcp de bash.
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 30s
 
   # ---- Observabilidad ----
   tempo:

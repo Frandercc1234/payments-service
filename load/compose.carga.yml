@@ -27,6 +27,12 @@ services:
     environment:
       <<: *agent-metrics
 
+  # Registro de cada pedido HTTP a Keycloak: muestra cuándo la API vuelve a bajar las claves (JWKS). La caché de claves
+  # de Spring vence cada 5 minutos y ese pedido puede frenar un pago: se cruza con la latencia por segundo.
+  keycloak:
+    environment:
+      KC_HTTP_ACCESS_LOG_ENABLED: "true"
+
   prometheus:
     volumes:
       - ./load/prometheus-carga.yml:/etc/prometheus/prometheus.yml:ro

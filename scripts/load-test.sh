@@ -205,6 +205,9 @@ prom_range tempo-go-mem '{job="tempo", __name__=~"go_memstats_heap_inuse_bytes|p
 prom_range api-p95 'histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{job="payments-api", uri="/payments", method="POST"}[2s])))'
 prom_range outbox '{job="payments-api", __name__=~"outbox_events_pending|outbox_oldest_pending_age_seconds"}'
 prom_range spans-tempo '{job="tempo", __name__=~"tempo_(distributor_spans_received_total|distributor_bytes_received_total|discarded_spans_total|ingester_live_traces)"}'
+# Pedidos a Keycloak durante la corrida (solo con load/compose.carga.yml, que enciende su registro de accesos): los
+# de /certs son la API o notificaciones bajando las claves; los de /token, los clientes virtuales de k6.
+docker logs --since "$START" payments-service-keycloak-1 > "$OUT/$RUN_ID-keycloak.log" 2>&1 || true
 sleep 2   # PostgreSQL publica las estadísticas de cada sesión con hasta ~1 s de demora
 PG_AFTER="$(pg_tables)"
 CGROUP_AFTER="$(cgroup_snapshot)"

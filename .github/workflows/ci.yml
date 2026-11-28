@@ -71,13 +71,15 @@ jobs:
             echo "ok: $q"
           done
 
-      # Umbral de rendimiento (docs/rendimiento.md): 25 pagos/s durante 60 s, después de 30 s de calentamiento.
+      # Umbral de rendimiento (docs/rendimiento.md): 25 pagos/s durante 60 s, después de 90 s de calentamiento (como el
+      # workflow de carga). El calentamiento manda pagos con token, así que el JIT ya compiló el camino de Spring Security
+      # cuando empieza lo medido; con 30 s la ráfaga del cambio de carga caía dentro del tramo medido (p95 de 35 ms).
       # Falla si la p95 pasa de 50 ms o si hay un solo error. Es un detector de regresiones grandes, no una medición.
       - name: Umbral de carga con k6 (25 pagos/s, p95 < 50 ms, 0 % de errores)
         env:
           RATE: "25"
           SECONDS_MEASURED: "60"
-          WARMUP_SECONDS: "30"
+          WARMUP_SECONDS: "90"
           THRESHOLD_P95_MS: "50"
         run: ./scripts/load-test.sh constant ci
 

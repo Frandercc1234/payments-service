@@ -15,7 +15,7 @@
 > dead-letter queue). Errors follow RFC 7807. Clients authenticate with **OAuth2 client credentials** (JWTs issued by Keycloak,
 > validated locally against its cached JWKS, with per-route roles). Each payment leaves **one distributed trace** across the three
 > processes (OpenTelemetry, Tempo) and a Grafana dashboard shows rate, latency and outbox lag. It was **load tested with k6**
-> (p95 of 6–7 ms up to 100 payments/s; a CI gate at 25 payments/s) and is deployed with a **Helm chart**, verified from scratch in a
+> (p95 under 10 ms from 10 to 100 payments/s; a CI gate at 25 payments/s) and is deployed with a **Helm chart**, verified from scratch in a
 > kind cluster on every push. Everything is tested against real PostgreSQL and RabbitMQ with Testcontainers, starts with a single
 > `docker compose up`, and is built, tested and smoke-tested end to end on every push with GitHub Actions.
 > **It is a portfolio project: the payment provider is simulated, notifications are simulated, and no real money is involved**
@@ -248,7 +248,7 @@ el procesador de cada corrida, está en [docs/rendimiento.md](docs/rendimiento.m
 
 | Escenario | Resultado |
 |---|---|
-| Barrido 10 → 100 pagos/s (5 corridas) | p95 de 6 a 7 ms en todos los escalones, 0 errores; la API usa 0,8 de 4 núcleos a 100 pagos/s |
+| Barrido 10 → 100 pagos/s (5 corridas) | p95 de menos de 10 ms de 10 a 100 pagos/s (8,9–9,5 ms a 10 pagos/s; 5,8–7,3 ms de 25 a 100), 0 errores; la API usa 0,8 de 4 núcleos a 100 pagos/s |
 | Pico 50 → 250 pagos/s durante 10 s | 0 errores; lo primero que se llena es el pool de conexiones; el outbox se vacía ~6 s después |
 | 30 clientes pagando desde la misma cuenta | ~535 pagos/s con p95 ~95 ms (el bloqueo de fila los pone en fila); el saldo cuadra exacto |
 | `Persistable` en las entidades con id asignado | 5 `SELECT` menos por pago (~77.000 lecturas por índice menos en 3 minutos a 100 pagos/s) |

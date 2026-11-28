@@ -6,7 +6,7 @@ Resultados de la fase P2: dónde y cómo se midió, qué se encontró, qué se c
 
 | Escenario | Resultado |
 |---|---|
-| Barrido 10 → 100 pagos/s (5 corridas, EPYC 7763) | p95 de 6,0 a 7,3 ms en todos los escalones, 0 errores |
+| Barrido 10 → 100 pagos/s (5 corridas, EPYC 7763) | p95 de menos de 10 ms de 10 a 100 pagos/s (8,9–9,5 ms a 10 pagos/s; 5,8–7,3 ms de 25 a 100), 0 errores |
 | Umbral de la CI (25 pagos/s, 60 s) | p95 < 50 ms y 0 % de errores; medido entre 13,9 y 15,1 ms en el runner más lento |
 | Pico 50 → 250 pagos/s | 0 errores; se llena primero el pool de conexiones; vuelve a lo normal en 1–2 s |
 | Cuenta caliente (30 clientes, una sola cuenta) | ~535 pagos/s, p95 ~95 ms, saldo exacto en las tres corridas |

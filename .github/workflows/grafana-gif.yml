@@ -45,7 +45,7 @@ jobs:
           STEP_SECONDS: "120"
           KEEP_GRAFANA: "1"
         run: |
-          mkdir -p gif/frames
+          mkdir -p gif/frames gif/logs
           # Rango fijo: desde ahora hasta el final previsto del barrido (90 s de calentamiento + 2 x 120 s + margen).
           FROM=$(( $(date +%s) * 1000 ))
           TO=$(( FROM + 360 * 1000 ))
@@ -56,9 +56,16 @@ jobs:
             while [ ! -e gif/stop ]; do
               start=$(date +%s)
               # --virtual-time-budget: tiempo para que Grafana pida los datos y dibuje los paneles antes de la captura.
-              timeout 30 google-chrome --headless=new --no-sandbox --disable-gpu --hide-scrollbars \
-                --window-size=1440,1000 --virtual-time-budget=15000 \
-                --screenshot="gif/frames/f-$(printf '%03d' "$i").png" "$URL" >/dev/null 2>&1 || true
+              # Un perfil nuevo por captura y sin /dev/shm: en la primera corrida, las capturas tomadas durante la carga
+              # fallaban sin dejar archivo. El log de Chrome de cada captura queda en gif/logs/.
+              n=$(printf '%03d' "$i")
+              profile=$(mktemp -d)
+              timeout 60 google-chrome --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage --hide-scrollbars \
+                --user-data-dir="$profile" --window-size=1440,1000 --virtual-time-budget=15000 \
+                --screenshot="$PWD/gif/frames/f-$n.png" "$URL" > "gif/logs/chrome-$n.log" 2>&1 \
+                || echo "captura $n: salida $?" >> gif/logs/fallas.txt
+              rm -rf "$profile"
+              echo "$n $(date +%s) $(( $(date +%s) - start )) s" >> gif/logs/tiempos.txt
               i=$((i + 1))
               sleep $(( 5 - ($(date +%s) - start) > 0 ? 5 - ($(date +%s) - start) : 0 ))
             done

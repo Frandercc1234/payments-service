@@ -4,7 +4,7 @@ name: Kubernetes (kind + Helm)
 # las MISMAS pruebas que corren contra Compose. Se verifica aquí y no en la máquina de desarrollo por la RAM (ver README).
 on:
   push:
-    branches: [main]
+    branches: [main, "p4-*"]     # main y las ramas de trabajo de P4 (es pesado para correr en cada rama)
   workflow_dispatch:
 
 permissions:

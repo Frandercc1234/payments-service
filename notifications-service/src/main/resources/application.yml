@@ -30,6 +30,19 @@ spring:
           initial-interval: 500ms
           multiplier: 2.0
 
+  # OAuth2 (P3): el servicio valida los JWT de Keycloak. Las claves se bajan por la red interna (keycloak:8080); el emisor es
+  # el que Keycloak escribe en el token, fijo en http://localhost:8180 (KC_HOSTNAME) se pida el token desde donde se pida.
+  # Con jwk-set-uri, issuer-uri NO dispara el descubrimiento: solo se compara con el claim "iss" del token.
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          jwk-set-uri: ${JWT_JWK_SET_URI:http://localhost:8180/realms/payments/protocol/openid-connect/certs}
+          issuer-uri: ${JWT_ISSUER:http://localhost:8180/realms/payments}
+          audiences: notifications-api
+          authorities-claim-name: roles     # mapper del realm: los roles del cliente en un claim "roles" de primer nivel
+          authority-prefix: ""              # pagos:crear y pagos:consultar tal cual, sin "SCOPE_" ni "ROLE_"
+
 app:
   events:
     exchange: payments.events

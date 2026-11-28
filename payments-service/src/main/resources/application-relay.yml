@@ -4,6 +4,9 @@ spring:
     web-application-type: none
   flyway:
     enabled: false          # el esquema lo gestiona la API; el relay solo lo usa
+  autoconfigure:
+    # Sin servidor web no hay nada que proteger: que Spring Security no arme un usuario con contraseña generada.
+    exclude: org.springframework.boot.autoconfigure.security.servlet.UserDetailsServiceAutoConfiguration
 
 app:
   outbox:

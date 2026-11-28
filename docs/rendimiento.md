@@ -359,14 +359,24 @@ Una corrida de cada lado.
 
 ### Keycloak
 
-Medido con el cgroup del contenedor (`scripts/container-memory.sh`) en dos corridas de la CI (commits 80b05d3 y 189cbfc) y en la
-corrida de carga. **En total, la memoria propia de Keycloak estuvo entre 459 y 516 MiB:**
+Memoria propia de Keycloak, separada por entorno. **Compose: 459–516 MiB. kind: 477–523 MiB.** Todas por debajo del corte de 650 MiB.
 
-| Momento | Memoria propia (`anon`) | Caché de archivos | Total | Límite |
+**Compose**, con el cgroup del contenedor (`scripts/container-memory.sh`):
+
+| Momento | Memoria propia (`anon`) | Caché de archivos | Total | Límite | Corrida |
+|---|---:|---:|---:|---:|---|
+| En reposo, recién importado el realm | 481 / 459 MiB | 170 MiB | 662 / 641 MiB | 768 MiB | CI [80b05d3](https://github.com/Frandercc1234/payments-service/actions/runs/46110015923) / [189cbfc](https://github.com/Frandercc1234/payments-service/actions/runs/46112624398) |
+| Después de la prueba de humo y del umbral de carga | 499 / 481 MiB | 170 MiB | 681 / 663 MiB | 768 MiB | CI [80b05d3](https://github.com/Frandercc1234/payments-service/actions/runs/46110015923) / [189cbfc](https://github.com/Frandercc1234/payments-service/actions/runs/46112624398) |
+| Máximo en 8 minutos a 100 pagos/s, 210 tokens emitidos | 516 MiB | 171 MiB | 697 MiB | 768 MiB | [carga](https://github.com/Frandercc1234/payments-service/actions/runs/46110591739) |
+
+**kind**, con el kubelet (`scripts/k8s-memory.sh`), después de la prueba de humo:
+
+| Corrida | Memoria propia | Working set | Total | Límite |
 |---|---:|---:|---:|---:|
-| En reposo, recién importado el realm (CI 80b05d3 / 189cbfc) | 481 / 459 MiB | 170 MiB | 662 / 641 MiB | 768 MiB |
-| Después de la prueba de humo y del umbral de carga (CI 80b05d3 / 189cbfc) | 499 / 481 MiB | 170 MiB | 681 / 663 MiB | 768 MiB |
-| Máximo en 8 minutos a 100 pagos/s, 210 tokens emitidos | 516 MiB | 171 MiB | 697 MiB | 768 MiB |
+| [`k8s.yml` en la rama de P4](https://github.com/Frandercc1234/payments-service/actions/runs/46169295343) | 477 MiB | 487 MiB | 659 MiB | 768 MiB |
+| [`k8s.yml` en `main` (f64da7b)](https://github.com/Frandercc1234/payments-service/actions/runs/46169936361) | 523 MiB | 533 MiB | 704 MiB | 768 MiB |
+
+La diferencia entre las dos corridas de kind es la misma configuración en otro runner: no cambia nada, sigue lejos del corte.
 
 Con `JAVA_OPTS_KC_HEAP="-Xms64m -Xmx320m"`: por defecto Keycloak toma el 70 % del límite del contenedor para el heap. La CI falla si la
 memoria propia de Keycloak pasa de 650 MiB. Durante la carga Keycloak casi no trabaja: solo emite un token por cliente virtual cada
@@ -393,7 +403,7 @@ En kind, con esos límites, después de la prueba de humo (kubelet):
 | Contenedor | Memoria propia | Límite | Uso |
 |---|---:|---:|---:|
 | api | 401 MiB | 608 MiB | 65 % |
-| keycloak | 477 MiB | 768 MiB | 62 % |
+| keycloak | 477 MiB (523 en `main`) | 768 MiB | 62 % (68 %) |
 | notifications | 347 MiB | 512 MiB | 67 % |
 | outbox-relay | 315 MiB | 512 MiB | 61 % |
 | grafana | 145 MiB | 512 MiB | 28 % |

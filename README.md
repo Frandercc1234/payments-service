@@ -204,9 +204,11 @@ de 4 clientes en paralelo, uno de cada diez pagos sin saldo (los 422 del panel d
 | postgres | 96 MiB | 97 MiB | — |
 | **Total** | **1.871 MiB** | **1.984 MiB** | |
 
-**Keycloak (P3)** suma un contenedor de 768 MiB de límite con el heap acotado (`-Xms64m -Xmx320m`). Medido en el runner de la CI
-con el cgroup del contenedor: **entre 459 y 516 MiB de memoria propia** (459–481 en reposo, 481–499 después de la prueba de humo y del
-umbral de carga, 516 como máximo en 8 minutos a 100 pagos/s), más ~170 MiB de caché de archivos, que el kernel libera. Con Keycloak el stack usa unos 2,4 GB y la suma de límites ronda 2,9 GB.
+**Keycloak (P3)** suma un contenedor de 768 MiB de límite con el heap acotado (`-Xms64m -Xmx320m`). Su memoria propia, medida en los
+runners de GitHub: **Compose 459–516 MiB** (459–481 en reposo, 481–499 después de la prueba de humo y del umbral, 516 como máximo en
+8 minutos a 100 pagos/s; CI [1](https://github.com/Frandercc1234/payments-service/actions/runs/46110015923) y [2](https://github.com/Frandercc1234/payments-service/actions/runs/46112624398), [carga](https://github.com/Frandercc1234/payments-service/actions/runs/46110591739)) y **kind 477–523 MiB**
+([rama](https://github.com/Frandercc1234/payments-service/actions/runs/46169295343), [main](https://github.com/Frandercc1234/payments-service/actions/runs/46169936361)), más ~170 MiB de caché de archivos que el kernel libera. Todo por debajo del corte de
+650 MiB con el que falla la CI. Con Keycloak el stack usa unos 2,4 GB y la suma de límites ronda 3 GB.
 
 Las JVM ocupan casi todo su límite porque el heap se dimensiona al 75 % del contenedor y la JVM no lo devuelve; no es una fuga.
 Grafana empezó con 384 MiB y no alcanzó: al dibujar el dashboard con tráfico tardaba minutos en responder (el kernel lo frenó contra su límite
@@ -287,7 +289,7 @@ publicación colgado y no solo un proceso muerto.
 | Contenedor | Memoria propia | Límite |
 |---|---:|---:|
 | api | 401 MiB | 608 MiB |
-| keycloak | 477 MiB | 768 MiB |
+| keycloak | 477 MiB (523 en `main`) | 768 MiB |
 | notifications | 347 MiB | 512 MiB |
 | outbox-relay | 315 MiB | 512 MiB |
 | grafana | 145 MiB | 512 MiB |

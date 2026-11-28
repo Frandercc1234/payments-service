@@ -95,6 +95,9 @@ echo "2) JVM nuevas (API, relay y notificaciones) y Tempo vacío"
 # Tempo guarda las trazas de la corrida anterior (bloques y WAL en /tmp del contenedor): recrearlo hace que cada corrida
 # empiece igual. En la ronda de 5 barridos del 2026-11-27 Tempo se colgó en la corrida 2, después de que la 1 lo llenó.
 compose up -d --force-recreate --no-deps tempo >/dev/null 2>&1
+# Recrear Tempo detiene también a Grafana (depends_on: tempo), y --no-deps no la vuelve a levantar. Si se pidió dejarla
+# encendida (workflow del GIF), se levanta de nuevo aquí; si no, igual se apaga en el paso 3.
+if [ "${KEEP_GRAFANA:-0}" = 1 ]; then compose up -d --no-deps grafana >/dev/null 2>&1; fi
 compose restart api outbox-relay notifications >/dev/null 2>&1
 for _ in $(seq 1 90); do
   curl -fsS http://localhost:8082/actuator/health >/dev/null 2>&1 \

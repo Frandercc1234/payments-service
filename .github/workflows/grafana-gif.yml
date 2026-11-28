@@ -4,7 +4,7 @@ name: GIF del dashboard (manual)
 # stack completo con Keycloak usa unos 2,5-2,9 GB y esa máquina tenía 610 MB libres con todo apagado.
 #
 # Levanta el stack, corre un barrido corto (5 pagos/s de calentamiento, después 25 y 50 pagos/s) y, mientras tanto, saca una
-# captura del dashboard cada 5 s con el Google Chrome que trae el runner (sin interfaz). ffmpeg arma el GIF. El rango de
+# captura del dashboard cada 10 s con el Google Chrome que trae el runner (sin interfaz). ffmpeg arma el GIF. El rango de
 # tiempo del dashboard es FIJO (el de la corrida entera), así el gráfico se ve avanzar de izquierda a derecha y el eje de
 # tiempo no se reescala en cada cuadro.
 on:
@@ -67,7 +67,7 @@ jobs:
               rm -rf "$profile"
               echo "$n $(date +%s) $(( $(date +%s) - start )) s" >> gif/logs/tiempos.txt
               i=$((i + 1))
-              sleep $(( 5 - ($(date +%s) - start) > 0 ? 5 - ($(date +%s) - start) : 0 ))
+              sleep $(( 10 - ($(date +%s) - start) > 0 ? 10 - ($(date +%s) - start) : 0 ))
             done
           ) &
           CAPTURE=$!
@@ -75,6 +75,15 @@ jobs:
           sleep 10                      # un par de cuadros más con la carga ya terminada
           touch gif/stop; wait "$CAPTURE" || true
           ls gif/frames | wc -l
+
+      # Por si Grafana vuelve a caerse: 0 o 143 = la detuvieron; 137 con OOMKilled=true = se quedó sin memoria.
+      - name: Estado de Grafana
+        if: always()
+        run: |
+          docker compose ps -a | tee gif/logs/compose-ps.txt
+          docker inspect payments-service-grafana-1             --format 'estado={{.State.Status}} salida={{.State.ExitCode}} OOMKilled={{.State.OOMKilled}} reinicios={{.RestartCount}} terminó={{.State.FinishedAt}}'             | tee gif/logs/grafana-estado.txt
+          docker logs payments-service-grafana-1 --tail 80 > gif/logs/grafana.log 2>&1 || true
+          echo "capturas: $(ls gif/frames | wc -l), fallas: $(wc -l < gif/logs/fallas.txt 2>/dev/null || echo 0)"
 
       - name: Armar el GIF
         run: |

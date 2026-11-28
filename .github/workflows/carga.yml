@@ -74,6 +74,16 @@ jobs:
       - name: Construir imágenes y levantar el stack
         run: docker compose up -d --build --wait --wait-timeout 420
 
+      # La variante antes-persistable construye la API y notificaciones del commit anterior al arreglo de Persistable
+      # (7beac1a), para medir el antes y el después en el mismo runner. Las opciones de JVM salen de Compose, así que
+      # las dos versiones corren con las mismas.
+      - name: Código de antes del arreglo (si alguna variante lo usa)
+        if: contains(inputs.pares, 'antes-persistable') || contains(inputs.variantes, 'antes-persistable')
+        run: |
+          git fetch -q --depth=1 origin 7beac1a0360da003d37ecd3bb60161798f824fb6
+          git worktree add "$RUNNER_TEMP/antes" FETCH_HEAD
+          echo "ANTES_DIR=$RUNNER_TEMP/antes" >> "$GITHUB_ENV"
+
       - name: Descargar k6
         run: docker pull -q grafana/k6:1.8.3
 

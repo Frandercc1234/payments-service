@@ -107,6 +107,14 @@ curl -fsS http://localhost:8082/actuator/health >/dev/null || { echo "La API no 
 echo "3) Grafana apagada durante la medición (solo dibuja: las trazas van a Tempo y las métricas a Prometheus)"
 compose stop grafana >/dev/null 2>&1 || true
 trap 'compose start grafana >/dev/null 2>&1 || true' EXIT
+# Lecturas por índice y filas insertadas por tabla (pg_stat_user_tables, acumulados; se reporta la diferencia).
+# Un SELECT por id antes de cada INSERT (merge en lugar de persist) se ve como una lectura por índice por fila insertada.
+pg_tables() {   # imprime: base.esquema.tabla|idx_scan|n_tup_ins
+  for db in payments notifications; do
+    compose exec -T postgres psql -q -t -A -F'|' -U payments -d "$db" -c       "SELECT '$db.' || schemaname || '.' || relname, coalesce(idx_scan, 0), n_tup_ins FROM pg_stat_user_tables" 2>/dev/null || true
+  done
+}
+PG_BEFORE="$(pg_tables)"
 CGROUP_BEFORE="$(cgroup_snapshot)"
 
 echo "   Muestreo de docker stats durante la corrida"
@@ -197,6 +205,8 @@ prom_range tempo-go-mem '{job="tempo", __name__=~"go_memstats_heap_inuse_bytes|p
 prom_range api-p95 'histogram_quantile(0.95, sum by (le) (rate(http_server_requests_seconds_bucket{job="payments-api", uri="/payments", method="POST"}[2s])))'
 prom_range outbox '{job="payments-api", __name__=~"outbox_events_pending|outbox_oldest_pending_age_seconds"}'
 prom_range spans-tempo '{job="tempo", __name__=~"tempo_(distributor_spans_received_total|distributor_bytes_received_total|discarded_spans_total|ingester_live_traces)"}'
+sleep 2   # PostgreSQL publica las estadísticas de cada sesión con hasta ~1 s de demora
+PG_AFTER="$(pg_tables)"
 CGROUP_AFTER="$(cgroup_snapshot)"
 HOST_AFTER="$(host_memory)"
 compose start grafana >/dev/null 2>&1 || true
@@ -289,6 +299,14 @@ WINDOW=$((END - MEASURED_FROM))
     END { printf "- %d consultas, %d sin respuesta o con error, %d lentas (> 1 s)", n, bad, slow
           if (bad) printf "; la primera falla fue en el segundo %d de la corrida", first
           print "" }' "$TEMPO_READY"
+  echo
+  echo "## Lecturas por índice y filas insertadas por tabla (PostgreSQL, toda la corrida)"
+  echo
+  echo "| Tabla | Filas insertadas | Lecturas por índice | Lecturas por fila insertada |"
+  echo "|---|---:|---:|---:|"
+  awk -F'|' 'NR==FNR { i0[$1]=$2; n0[$1]=$3; next }
+    { di=$2-i0[$1]; dn=$3-n0[$1]; if (dn > 0) printf "| %s | %d | %d | %.2f |\n", $1, dn, di, di/dn }' \
+    <(printf '%s\n' "$PG_BEFORE") <(printf '%s\n' "$PG_AFTER") | sort
   echo
   echo "## Memoria propia (anon) y caché de archivos (file) por contenedor (cgroup cada segundo, MiB)"
   echo

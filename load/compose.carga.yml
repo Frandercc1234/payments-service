@@ -16,7 +16,8 @@ services:
     environment:
       <<: *agent-metrics
       # Cada pausa de GC y cada safepoint con su hora: para ver si las peticiones lentas coinciden con una pausa de la JVM.
-      JDK_JAVA_OPTIONS: "-Xlog:gc,safepoint:file=/tmp/gc.log:time,uptimemillis,level,tags"
+      # Las mismas opciones de memoria que docker-compose.yml, más el log.
+      JDK_JAVA_OPTIONS: "-Xms144m -XX:MetaspaceSize=160m -Xlog:gc,safepoint:file=/tmp/gc.log:time,uptimemillis,level,tags"
 
   outbox-relay:
     environment:

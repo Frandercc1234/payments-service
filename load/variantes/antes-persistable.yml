@@ -1,0 +1,13 @@
+# Variante: la API, el relay y notificaciones construidos del código de antes del arreglo de Persistable (commit 7beac1a,
+# que solo agrega las pruebas). El workflow de carga deja ese código en $ANTES_DIR. Imágenes con otro nombre para no
+# pisar las actuales.
+services:
+  api:
+    image: payments-service:antes-persistable
+    build: ${ANTES_DIR:?la variante necesita ANTES_DIR}/payments-service
+  outbox-relay:
+    image: payments-service:antes-persistable
+    build: ${ANTES_DIR:?la variante necesita ANTES_DIR}/payments-service
+  notifications:
+    image: notifications-service:antes-persistable
+    build: ${ANTES_DIR:?la variante necesita ANTES_DIR}/notifications-service

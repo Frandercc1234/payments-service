@@ -67,6 +67,10 @@ services:
       WEBHOOK_SECRET: ${WEBHOOK_SECRET:-dev-only-secret-change-me}
       <<: *otel
       OTEL_SERVICE_NAME: payments-api
+      # Memoria (P2, docs/rendimiento.md): Serial GC (la JVM lo elige sola con 512 MiB). El umbral de metaspace por encima
+      # de los ~129 MiB que usa con el agente y el heap inicial igual al que ya reserva con carga evitan los Full GC del
+      # arranque. No mejora la latencia con carga. load/compose.carga.yml repite estas opciones (la variable se reemplaza).
+      JDK_JAVA_OPTIONS: "-Xms144m -XX:MetaspaceSize=160m"
     ports:
       - "8082:8080"      # en el host 8082 (el 8080 suele estar ocupado); dentro de la red sigue siendo api:8080
     mem_limit: 512m

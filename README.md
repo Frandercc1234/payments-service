@@ -203,6 +203,24 @@ Las JVM ocupan casi todo su límite porque el heap se dimensiona al 75 % del con
 Grafana empezó con 384 MiB y no alcanzó: al dibujar el dashboard con tráfico tardaba minutos en responder (el kernel lo frenó contra su límite
 millones de veces), así que quedó en 512 MiB. Con 512 MiB y el dashboard abierto durante el tráfico de demostración llegó a 362 MiB y respondió sin demoras.
 
+## Rendimiento
+
+Medido con k6 en un runner de GitHub (4 núcleos), con los mismos límites de memoria que en Compose. El detalle, con cada tabla y
+el procesador de cada corrida, está en [docs/rendimiento.md](docs/rendimiento.md).
+
+| Escenario | Resultado |
+|---|---|
+| Barrido 10 → 100 pagos/s (5 corridas) | p95 de 6 a 7 ms en todos los escalones, 0 errores; la API usa 0,8 de 4 núcleos a 100 pagos/s |
+| Pico 50 → 250 pagos/s durante 10 s | 0 errores; lo primero que se llena es el pool de conexiones; el outbox se vacía ~6 s después |
+| 30 clientes pagando desde la misma cuenta | ~535 pagos/s con p95 ~95 ms (el bloqueo de fila los pone en fila); el saldo cuadra exacto |
+| `Persistable` en las entidades con id asignado | 5 `SELECT` menos por pago (~77.000 lecturas por índice menos en 3 minutos a 100 pagos/s) |
+| Umbral en la CI | 25 pagos/s durante 60 s: p95 < 50 ms y 0 % de errores |
+
+Lo que cambió por lo medido: RabbitMQ sin *busy-wait* de Erlang (~61 % → ~42 % de un núcleo en reposo), Tempo con bloques de
+1 minuto, 2 horas de retención y límites de ingesta, `Persistable` y dos opciones de arranque de la JVM de la API.
+
+Para medir: Actions → **Carga (k6, manual)** → Run workflow (escenario `sweep`, `constant`, `spike` o `hot`). No corre en cada push.
+
 ## Cómo correrlo
 
 Requisitos: **Docker** (con Compose). Para compilar y probar en local: **JDK 21** (cada servicio trae su wrapper `mvnw`, que descarga Maven).
@@ -392,6 +410,22 @@ Cada decisión incluye la alternativa que se descartó y por qué.
     *Descartado:* Kafka (un registro de eventos distribuido es más de lo que pide un flujo de notificaciones de bajo volumen y pide más infraestructura) y colas dentro de PostgreSQL
     (sin enrutamiento ni DLQ nativos).
 
+17. **Medir la carga en un runner de GitHub, con modelo abierto y el mismo estado de datos en cada corrida.**
+    *Descartado:* medir en la máquina de desarrollo (Windows paginaba la VM de Docker y las corridas no se podían comparar) y el modelo cerrado
+    para el barrido (con clientes que esperan la respuesta, una API lenta recibe menos carga y la saturación no se ve).
+
+18. **`Persistable` en las entidades con id asignado, para que `save()` haga un INSERT sin SELECT previo.**
+    *Descartado:* `@Version` (una columna y una migración solo para esto) y llamar a `entityManager.persist()` directo (saca a los servicios
+    del repositorio de Spring Data). Se comprobó primero con una prueba que falla (`StatementInspector`) y después en la traza.
+
+19. **Tempo con límites de ingesta, sin subir su memoria ni muestrear.**
+    *Descartado:* subir el límite de 512 MiB (más RAM en la máquina de desarrollo) y muestrear (se pierde la traza de pagos que sí importan).
+    El costo: con carga alta sostenida Tempo cae igual (ver Límites); los pagos no se ven afectados.
+
+20. **Serial GC con `-Xms144m -XX:MetaspaceSize=160m` en la API.**
+    *Descartado:* forzar G1. Evitaría los Full GC con carga, pero usa memoria fuera del heap y con el agente a la API le quedan 22–30 MiB libres.
+    Las dos opciones solo mejoran el arranque, no la latencia con carga.
+
 ## Límites
 
 Esto es un **proyecto de portafolio**, no un sistema listo para producción. Sin rodeos:
@@ -412,15 +446,25 @@ Esto es un **proyecto de portafolio**, no un sistema listo para producción. Sin
 - **Los reintentos del consumidor no distinguen errores.** Un mensaje envenenado también se reintenta 3 veces antes de ir a la DLQ (con retardo creciente); podría clasificarse
   para ir directo a la DLQ. Tampoco hay herramienta para reprocesar mensajes desde la DLQ: se inspeccionan a mano desde la consola de RabbitMQ.
 - **Un solo nodo de RabbitMQ y un solo PostgreSQL**, sin réplicas ni alta disponibilidad. El contrato del evento no tiene pruebas de contrato entre servicios (cada uno prueba su copia).
-- **Escalabilidad no demostrada.** El bloqueo por fila serializa los pagos de una misma cuenta (una cuenta muy activa es un cuello de botella). Las pruebas de concurrencia corren contra una sola
+- **Escalabilidad no demostrada.** El bloqueo por fila serializa los pagos de una misma cuenta (una cuenta muy activa es un cuello de botella: medido, ~535 pagos/s como techo). Las pruebas de concurrencia corren contra una sola
   instancia de la aplicación; con varias instancias la corrección se apoya en la base de datos, pero eso no está probado aquí.
 - **Observabilidad sin alertas ni logs centralizados.** Hay métricas, dashboard y trazas de punta a punta, pero no hay reglas de alerta (Alertmanager) ni logs en un backend
   (siguen en `docker compose logs`). Las trazas viven en el contenedor de Tempo y se pierden al recrearlo. Sin OpenTelemetry Collector: los agentes exportan directo a Tempo.
-  Se trazan el 100 % de las peticiones (sin muestreo). Tampoco hay limitación de tasa (*rate limiting*).
+  Se trazan el 100 % de las peticiones (sin muestreo). Tampoco hay limitación de tasa (*rate limiting*) en la API.
 - **Las trazas de más de 2 horas no se ven.** Tempo tiene 512 MiB y arma en memoria cada bloque al cerrarlo: con bloques de 5 minutos tocaba
   el límite a 100 pagos/s y, con 24 horas de retención, los bloques acumulados lo terminaron colgando (P2). Ahora cierra bloques de 1 minuto y
   borra lo que tiene más de 2 horas. Para un entorno local alcanza; en producción el almacenamiento de trazas iría a un backend con disco propio.
   Un Tempo colgado sigue "running" para Docker: lo delata `up{job="tempo"}` en Prometheus (panel "Tempo arriba" y comprobación en la CI).
+- **Tempo, con 512 MiB, deja de responder después de unos 10 minutos seguidos de carga alta**, también a 100 pagos/s (medido en los runners
+  de GitHub). Con sobrecarga rechaza spans (límites de ingesta) en lugar de recibirlo todo, pero eso no evita la caída. Los pagos no se ven
+  afectados: se pierden trazas. Sospecha sin confirmar: la compactación. En Kubernetes (P4) la sonda de `/ready` lo reinicia.
+- **Pausas de GC con carga.** La API usa Serial GC (la JVM lo elige con 512 MiB): un Full GC de code cache al principio y uno de *old gen*
+  cada ~30 minutos a 100 pagos/s frenan unos 140–240 ms. G1 los evitaría, pero con el agente de OpenTelemetry a la API le quedan 22–30 MiB
+  libres en el peor caso; queda para reevaluar con más memoria.
+- **Ráfagas de 100 a 500 ms sin explicar** a carga baja, solo en un tipo de runner (AMD EPYC 9V74). Descartados el pool, los hilos, el GC,
+  la CPU y el agente (ver `docs/rendimiento.md`).
+- **Las cifras de rendimiento son de runners compartidos** con k6 en la misma máquina que el sistema, y el procesador cambia de corrida a
+  corrida: sirven para comparar entre sí, no como capacidad de producción.
 - **Configuración de desarrollo:** `docker-compose.yml` expone PostgreSQL y RabbitMQ con contraseñas por defecto, el secreto del webhook tiene un valor de desarrollo,
   Grafana deja entrar sin login como Viewer y `/actuator/prometheus` no pide credenciales. No usar así fuera de una máquina local.
 - **Versión de Spring Boot:** el proyecto usa Spring Boot **3.5.16**, la última línea 3.x, tal como se pidió. Spring Initializr ya solo ofrece la línea 4.x, así que migrar es el siguiente paso natural.

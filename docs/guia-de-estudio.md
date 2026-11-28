@@ -517,6 +517,73 @@ Para métricas, `prom-client` con un endpoint `/metrics` cumple el papel de Micr
    Desacopla las apps del backend: reintentos y buffer centralizados, muestreo por cola (*tail sampling*: guardar solo las trazas lentas o con error) y quitar datos sensibles antes de exportar.
    Aquí se omitió por memoria.
 
+## 15. Pruebas de carga con k6 y lo que enseñaron
+
+**Lo nuevo, explicado desde cero.**
+- **k6** es una herramienta de carga: un script en JavaScript describe qué pedidos hacer y a qué ritmo, y k6 mide cada respuesta.
+  Corre en un contenedor (`grafana/k6`), así que no hay que instalar nada.
+- **Modelo abierto contra cerrado.** En el *abierto* (`constant-arrival-rate`) k6 manda N pedidos por segundo aunque la API tarde: es
+  como el tráfico real, donde los clientes no esperan a los demás. Si la API se frena, los pedidos se acumulan y se ve. En el
+  *cerrado* (`constant-vus`) hay N clientes y cada uno manda el siguiente pedido cuando recibe la respuesta: si la API se frena, los
+  clientes también, y la carga baja sola. El cerrado esconde la saturación; aquí se usa solo a propósito, en la cuenta caliente.
+- **Percentiles.** p95 = el 95 % de los pedidos tardó eso o menos. Ver sección 14 sobre por qué no el promedio.
+- **Umbral (*threshold*).** Una condición que, si no se cumple, hace fallar a k6 con código de salida distinto de 0: así la CI falla.
+- **Ley de Little:** clientes en el sistema = throughput × tiempo de respuesta. Si el throughput tiene un techo, más clientes solo
+  agregan espera.
+- **cgroup v2.** Docker limita cada contenedor con un *cgroup* del kernel. Sus archivos dicen la verdad sobre el contenedor:
+  `memory.current` (memoria total, **incluida la caché de archivos**), `memory.stat` (desglose: `anon` es la memoria propia del
+  proceso, `file` la caché que el kernel puede liberar), `memory.events` (cuántas veces chocó con el límite), `cpu.pressure`
+  (cuánto tiempo hubo tareas esperando CPU).
+- **GC de la JVM.** Con menos de 2 CPU o menos de 1.792 MB, la JVM elige **Serial**: un solo hilo y todo frenado mientras limpia.
+  Las pausas *jóvenes* (objetos recién creados) son cortas; un *Full GC* revisa todo el heap y tarda más. **G1** limpia por regiones
+  y marca en paralelo, pero usa más memoria fuera del heap.
+- **`Persistable` de Spring Data.** `repository.save(x)` decide entre `persist` (INSERT) y `merge` (SELECT y después INSERT o
+  UPDATE) mirando si la entidad es nueva. Por defecto, "nueva" es "id en `null`". Si el id se asigna en el código (un UUID), nunca es
+  `null`, así que hace `merge`: una ida y vuelta a la base de más por fila. Implementar `Persistable` le dice cuándo es nueva.
+
+**Qué hace en este proyecto.**
+- `load/`: los escenarios (`sweep.js` barrido, `constant.js` carga constante con umbral, `spike.js` pico, `hot-account.js` cuenta
+  caliente), `lib.js` (pagos con `Idempotency-Key` única) y `reset.sql` (mismos datos en cada corrida).
+- `scripts/load-test.sh`: prepara las mismas condiciones (datos, colas, JVM nuevas, Tempo recreado), corre k6 y guarda todo lo
+  necesario para explicar un resultado: CPU y memoria (`anon` y `file`) por contenedor cada segundo, el log de GC, el pool de
+  conexiones, la p95 medida dentro de la API, el outbox y las lecturas por índice de cada tabla.
+- `.github/workflows/carga.yml`: workflow manual que mide en un runner de GitHub (la máquina de desarrollo paginaba). La CI corre un
+  umbral corto: 25 pagos/s, p95 < 50 ms, 0 % de errores.
+- Lo que se cambió por lo medido: RabbitMQ sin *busy-wait*, Tempo con bloques de 1 minuto, 2 h de retención y límites de ingesta,
+  `Persistable` en las entidades con id asignado y `-Xms144m -XX:MetaspaceSize=160m` en la API. Todo está en `docs/rendimiento.md`.
+
+**Preguntas de entrevista.**
+1. *¿Por qué mediste en un runner de GitHub y no en tu máquina?*
+   Porque en mi máquina Windows paginaba la VM de Docker y las corridas no eran comparables. Y aun en los runners, el procesador
+   cambia de una corrida a otra (a 25 pagos/s: ~7 ms en un EPYC 7763 y ~14 ms en un EPYC 9V74): por eso solo comparo corridas del
+   mismo job y cada tabla dice el procesador.
+2. *¿Por qué el umbral de la CI es 50 ms si la p95 real es 7 ms?*
+   Porque la CI corre en el procesador que toque y comparte la máquina con todo el stack. 50 ms es más de 3 veces la peor p95 medida
+   en el runner más lento: no falla por ruido y sí detecta una regresión grande (una consulta sin índice, un N+1).
+3. *¿Qué se llena primero con un pico de tráfico?*
+   El pool de conexiones a la base (10): en el pico de 250 pagos/s hubo hasta 42 hilos esperando conexión, antes de que la CPU
+   llegara a la mitad. Recién después se ocupan los hilos de Tomcat.
+4. *¿Qué pasa si 30 clientes pagan a la vez desde la misma cuenta?*
+   El bloqueo de fila los pone en fila: el throughput queda en ~535 pagos/s con 10 o con 30 clientes, y la latencia crece con los
+   clientes (ley de Little). El saldo final cuadró exacto en las tres corridas: ni un pago perdido ni aplicado dos veces.
+5. *Tempo mostraba 512 MiB de 512 y no pasaba nada. ¿Por qué?*
+   `memory.current` incluye la caché de archivos, y Tempo escribe un bloque por minuto. El kernel libera esa caché cuando hace
+   falta. Lo que lleva a un OOM es la memoria propia (`anon`). Hay que mirar `memory.stat`, no solo `docker stats`.
+6. *¿Por qué `save()` hacía un SELECT antes de cada INSERT y cómo lo comprobaste?*
+   Porque el id era un UUID asignado en el código y Spring Data no podía saber que la entidad era nueva: hacía `merge`. Escribí
+   primero una prueba con un `StatementInspector` de Hibernate (ve cada sentencia SQL) que exige que no haya un SELECT de la misma
+   tabla, la vi fallar en la CI y después implementé `Persistable` con una marca `@Transient` que se apaga en `@PostPersist` y
+   `@PostLoad`. En la traza de la CI desaparecieron los 5 SELECT. Descarté `@Version` (agrega una columna solo para esto) y llamar
+   a `entityManager.persist` directo (saca a los servicios del repositorio).
+7. *¿Por qué no pasaste a G1?*
+   Evitaría los Full GC de *old gen* con carga, pero usa memoria fuera del heap y con el agente de OpenTelemetry a la API le quedan
+   22–30 MiB de 512 en el peor caso. Me quedé con Serial y solo moví dos umbrales del arranque, sabiendo que eso no mejora la
+   latencia con carga.
+8. *¿Qué dejaste sin explicar?*
+   Ráfagas de 100 a 500 ms a carga baja que solo aparecieron en un tipo de procesador. Descarté el pool, los hilos, el GC, la CPU y
+   el agente, y lo documenté como no explicado en lugar de abrir una investigación sin fin. Y Tempo, que con 512 MiB cae después de
+   unos 10 minutos de carga alta: es un límite conocido, con la compactación como sospecha.
+
 ---
 
 ## Piezas complementarias

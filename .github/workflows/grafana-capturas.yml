@@ -59,8 +59,9 @@ jobs:
           URL="http://localhost:3000/d/payments-overview/?orgId=1&from=${FROM}&to=${TO}&kiosk"
           echo "$URL" > capturas/url.txt
 
-          sleep 80;  captura 1-antes      # calentamiento a 5 pagos/s
-          sleep 230; captura 2-durante    # escalón de 50 pagos/s
+          # k6: 0-90 s calentamiento a 5 pagos/s, 90-210 s a 25, 210-330 s a 50. Cada captura tarda ~20 s.
+          sleep 70;  captura 1-antes      # calentamiento a 5 pagos/s (~70-90 s)
+          sleep 170; captura 2-durante    # escalón de 50 pagos/s (~260-280 s)
           wait "$CARGA" || echo "load-test.sh terminó con error"
           sleep 45;  captura 3-despues    # la carga ya terminó
           tail -20 capturas/logs/carga.txt

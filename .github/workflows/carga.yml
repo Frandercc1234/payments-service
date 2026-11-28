@@ -12,6 +12,9 @@ on:
       variantes:
         description: "Variantes a comparar, separadas por coma: base o archivos de load/variantes/ sin .yml (p. ej. base,gomemlimit)"
         default: "base"
+      pares:
+        description: "Opcional: pares escenario:variante separados por coma (p. ej. hot:base,sweep:sin-agente). Si se llena, reemplaza a escenario y variantes"
+        default: ""
       corridas:
         description: "Corridas por variante (todas en el mismo runner, una detrás de otra)"
         default: "5"
@@ -40,7 +43,7 @@ concurrency:
 
 jobs:
   carga:
-    name: ${{ inputs.escenario }} (${{ inputs.variantes }}, ${{ inputs.corridas }} corridas)
+    name: ${{ inputs.pares != '' && inputs.pares || format('{0} ({1})', inputs.escenario, inputs.variantes) }}, ${{ inputs.corridas }} corridas
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
@@ -82,16 +85,21 @@ jobs:
           THRESHOLD_P95_MS: ${{ inputs.umbral }}
         run: |
           failed=""
-          for variant in $(echo "${{ inputs.variantes }}" | tr ',' ' '); do
+          pares="${{ inputs.pares }}"
+          if [ -z "$pares" ]; then
+            for v in $(echo "${{ inputs.variantes }}" | tr ',' ' '); do pares="$pares,${{ inputs.escenario }}:$v"; done
+          fi
+          for par in $(echo "$pares" | tr ',' ' '); do
+            escenario="${par%%:*}"; variant="${par#*:}"
             if [ "$variant" = base ]; then
               export COMPOSE_FILE=docker-compose.yml:load/compose.carga.yml
             else
               export COMPOSE_FILE=docker-compose.yml:load/compose.carga.yml:load/variantes/$variant.yml
             fi
-            echo "::group::Variante $variant"
+            echo "::group::$escenario con la variante $variant"
             docker compose up -d --wait --wait-timeout 420   # recrea solo los servicios que cambian con la variante
             for i in $(seq 1 "${{ inputs.corridas }}"); do
-              ./scripts/load-test.sh "${{ inputs.escenario }}" "$variant-$i" || failed="$failed $variant-$i"
+              ./scripts/load-test.sh "$escenario" "$variant-$i" || failed="$failed $escenario-$variant-$i"
             done
             echo "::endgroup::"
           done
@@ -106,7 +114,7 @@ jobs:
         if: always()
         run: |
           {
-            echo "## ${{ inputs.escenario }}: ${{ inputs.variantes }}"
+            echo "## ${{ inputs.pares != '' && inputs.pares || format('{0}: {1}', inputs.escenario, inputs.variantes) }}"
             echo
             echo '```'; grep -E "^(Model name|CPU\(s\)):" -h load/results/hardware.txt || true; echo '```'
             for f in load/results/*-sweep.md load/results/*-constant.md load/results/*-spike.md load/results/*-hot.md; do

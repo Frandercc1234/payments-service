@@ -1,0 +1,13 @@
+# Variante: las tres JVM sin el agente de OpenTelemetry (sigue en la imagen, pero no instrumenta nada).
+# Sirve para separar cuánto metaspace, code cache y CPU agrega el agente en la API. Sin agente no hay trazas ni
+# métricas propias del agente: Prometheus marca esos objetivos como caídos y es lo esperado.
+x-sin-agente: &sin-agente
+  OTEL_JAVAAGENT_ENABLED: "false"
+
+services:
+  api:
+    environment: *sin-agente
+  outbox-relay:
+    environment: *sin-agente
+  notifications:
+    environment: *sin-agente

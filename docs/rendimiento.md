@@ -412,5 +412,11 @@ En kind, con esos límites, después de la prueba de humo (kubelet):
 | tempo | 37 MiB | 512 MiB | 7 % |
 | prometheus | 30 MiB | 384 MiB | 7 % |
 
+Reinicios: `k8s.yml` exige cero. Dos fallaron en P4 por causas distintas, ninguna de memoria. La primera corrida: Kubernetes
+inyectaba `RABBITMQ_PORT=tcp://...` y Spring no arrancaba (se apagó con `enableServiceLinks: false`). Después, RabbitMQ se reiniciaba
+a veces en el primer arranque por la carrera del cookie de Erlang (`eacces`, 2 de 3 corridas: [1](https://github.com/Frandercc1234/payments-service/actions/runs/46195571814),
+[2](https://github.com/Frandercc1234/payments-service/actions/runs/46195945544)); lo resolvió un initContainer (README, decisión 30). Ese reinicio no lo causaban los service links, como se había
+supuesto al principio sin comprobarlo.
+
 El workflow `k8s.yml` falla si la memoria propia de un contenedor pasa del 90 % de su límite. Sin carga en kind: la carga sigue
 midiéndose en Compose (`carga.yml`).

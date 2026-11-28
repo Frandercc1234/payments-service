@@ -280,7 +280,7 @@ desarrollo (ver "Límites").
 
 | Qué | Cómo está en el chart |
 |---|---|
-| PostgreSQL, RabbitMQ | StatefulSet con su volumen (PVC). RabbitMQ con el umbral de memoria fijo en 300 MiB |
+| PostgreSQL, RabbitMQ | StatefulSet con su volumen (PVC). RabbitMQ con el umbral de memoria fijo en 300 MiB y su cookie de Erlang creado por un initContainer |
 | API, relay, notificaciones, Keycloak, Tempo, Prometheus, Grafana | Deployment |
 | Acceso desde afuera | NodePort publicados por kind en los **mismos puertos que Compose** (8082, 8081, 8180, 3000, 3200, 9090) |
 | Configuración | los mismos archivos que Compose (realm, Tempo, Prometheus, Grafana, script de la base), pasados con `--set-file` |
@@ -598,6 +598,22 @@ Cada decisión incluye la alternativa que se descartó y por qué.
 28. **NodePort en los mismos puertos que Compose, no un Ingress.**
     *Descartado:* ingress-nginx: otro componente y más memoria para algo que en kind resuelven los NodePort. Con los mismos puertos, la
     prueba de humo y los scripts corren sin cambios, y el emisor de los tokens sigue siendo `localhost:8180`.
+
+29. **`enableServiceLinks: false` en todos los pods.** Por defecto Kubernetes inyecta una variable por cada Service del namespace, como
+    `RABBITMQ_PORT=tcp://10.96.x.x:5672`; Spring la leía como el puerto del broker y la API y notificaciones no arrancaban (primera
+    corrida de `k8s.yml`). Los servicios se encuentran por DNS.
+    *Descartado:* renombrar las variables de la aplicación para esquivar los nombres que inyecta Kubernetes: se rompería la próxima vez
+    que se agregue un Service.
+
+30. **El cookie de Erlang de RabbitMQ lo crea un initContainer.** RabbitMQ se reiniciaba al arrancar en 2 de 3 corridas de `k8s.yml`
+    ([1](https://github.com/Frandercc1234/payments-service/actions/runs/46195571814), [2](https://github.com/Frandercc1234/payments-service/actions/runs/46195945544)): `Error when reading /var/lib/rabbitmq/.erlang.cookie: eacces`. En el primer arranque el
+    cookie no existe y lo crea quien llegue primero; a veces era la sonda de arranque (`rabbitmq-diagnostics`, que corre como root), y
+    el servidor, que corre como usuario `rabbitmq`, no podía leerlo. El initContainer lo crea si falta y lo deja del usuario `rabbitmq`
+    con permisos 400. Se encontró con el diagnóstico de reinicios que quedó en `k8s.yml` (motivo de salida y `logs --previous`).
+    *Descartado:* el cookie desde un Secret montado como archivo, que es lo más común. Kubernetes monta los archivos de un Secret
+    como propiedad de root (con `fsGroup` cambia el grupo, no el dueño), y Erlang exige que el cookie sea del usuario que corre el
+    proceso y legible solo por él: un Secret con modo 0400 queda ilegible para `rabbitmq` y con 0440 Erlang lo rechaza por permisos.
+    Haría falta un initContainer igual, para copiarlo. Con un solo nodo, el cookie no tiene que coincidir con otro: generarlo alcanza.
 
 ## Límites
 

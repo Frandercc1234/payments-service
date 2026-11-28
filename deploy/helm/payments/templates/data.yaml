@@ -87,6 +87,28 @@ spec:
       labels: {{- include "payments.labels" (dict "name" "rabbitmq") | nindent 8 }}
     spec:
       enableServiceLinks: false   # ver _helpers.tpl: sin variables RABBITMQ_PORT=tcp://... que rompen a Spring
+      initContainers:
+        # El cookie de Erlang, listo antes de arrancar. Si no existe, lo crea quien llegue primero: a veces la sonda de
+        # arranque (rabbitmq-diagnostics, que corre como root) antes que el servidor, y el servidor (usuario rabbitmq) no
+        # podía leerlo: "Error when reading /var/lib/rabbitmq/.erlang.cookie: eacces" y un reinicio (2 de 3 corridas de
+        # k8s.yml). Aquí se crea si falta y siempre queda del usuario rabbitmq con permisos 400.
+        - name: erlang-cookie
+          image: {{ .Values.images.rabbitmq }}
+          imagePullPolicy: {{ .Values.pullPolicy }}
+          command:
+            - sh
+            - -c
+            - |
+              set -e
+              c=/var/lib/rabbitmq/.erlang.cookie
+              [ -s "$c" ] || head -c 24 /dev/urandom | od -An -tx1 | tr -dc '0-9a-f' > "$c"
+              chown rabbitmq:rabbitmq /var/lib/rabbitmq "$c"
+              chmod 400 "$c"
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/rabbitmq }
       containers:
         - name: rabbitmq
           image: {{ .Values.images.rabbitmq }}

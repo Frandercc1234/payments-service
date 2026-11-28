@@ -706,7 +706,12 @@ proceso: la JVM tarda más en arrancar y pide más memoria fuera del heap, por e
 7. *¿Qué te pasó con las variables `RABBITMQ_PORT`?*
    Kubernetes inyecta por defecto una variable por cada Service (`RABBITMQ_PORT=tcp://10.96.x.x:5672`), y Spring la leyó como el puerto
    del broker: la API no arrancaba. Se apaga con `enableServiceLinks: false`; los servicios se encuentran por DNS.
-8. *¿Por qué kind en la CI y no un clúster en la nube?*
+8. *RabbitMQ se reiniciaba a veces al arrancar en Kubernetes. ¿Qué era?*
+   El cookie de Erlang. En el primer arranque no existe y lo crea quien llegue primero. A veces llegaba antes la sonda de arranque
+   (`rabbitmq-diagnostics`, que corre como root) y lo creaba como root; el servidor, que corre como usuario `rabbitmq`, no podía
+   leerlo (`eacces`) y terminaba. Lo encontré dejando en `k8s.yml` el motivo de salida y los logs del arranque anterior de cualquier
+   contenedor que se reinicie. Se arregló con un initContainer que crea el cookie con el dueño y los permisos correctos.
+9. *¿Por qué kind en la CI y no un clúster en la nube?*
    Porque no cuesta nada y se crea y se borra en cada corrida. No es un clúster real (un nodo, sin red ni almacenamiento de verdad),
    así que prueba los manifiestos y el arranque, no la alta disponibilidad.
 
